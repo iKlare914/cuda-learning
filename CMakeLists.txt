@@ -14,7 +14,7 @@ function(add_learning_executable target)
         $<$<COMPILE_LANGUAGE:CXX>:-Wall>
         $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
         $<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>
-        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-lineinfo>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-Xptxas=-v,-warn-spills> # warning of register spill
@@ -48,4 +48,6 @@ if(ENABLE_CUDA)
     add_learning_executable(naive_fa2_d64 exercise/cuda/fa2/naive_fa2_d64.cu)
     add_learning_executable(kv_tile_reuse_fa2_d64 exercise/cuda/fa2/kv_tile_reuse_fa2_d64.cu)
     add_learning_executable(cute_layout_test exercise/cute/layout_test.cu)
+    add_learning_executable(sgemm_1 exercise/cute/sgemm_1.cu)
+    add_learning_executable(sgemm_2 exercise/cute/sgemm_2.cu)
 endif()
