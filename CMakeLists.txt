@@ -21,6 +21,7 @@ function(add_learning_executable target)
     )
     target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/include")
     target_link_libraries(${target} PRIVATE CUDA::cudart_static) # link static runtime libaray so that cpp files can use cuda runtime api functions
+    target_link_libraries(${target} PRIVATE matmul_reference)
 endfunction()
 
 option(ENABLE_CUDA "Build CUDA kernel experiments" ON)
@@ -34,6 +35,11 @@ if(ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
+
+    add_library(matmul_reference STATIC include/matmul_reference.cu)
+    target_include_directories(matmul_reference PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    # Find the vendored CUTLASS utilities without shadowing system headers.
+    target_compile_options(matmul_reference PRIVATE "-Xcompiler=-iquote,${PROJECT_SOURCE_DIR}/include/cutlass")
 
     add_learning_executable(matmul gpu-mode/lecture4/matmul.cu)
     add_learning_executable(naive_coarsed_matmul gpu-mode/lecture4/naive_coarsed_matmul.cu)
@@ -50,4 +56,5 @@ if(ENABLE_CUDA)
     add_learning_executable(cute_layout_test exercise/cute/layout_test.cu)
     add_learning_executable(sgemm_1 exercise/cute/sgemm_1.cu)
     add_learning_executable(sgemm_2 exercise/cute/sgemm_2.cu)
+    add_learning_executable(tc_sgemm_2 exercise/cute/tc_sgemm_2.cu)
 endif()

@@ -35,33 +35,6 @@ __global__ void tiled_matmul(const float* a, const float* b, float* c, const int
     }
 }
 
-// Row-major matrices: A[m, k] * B[k, n] = res[m, n].
-void matmul(const std::vector<float>& a, const std::vector<float>& b,
-            std::vector<float>& res, int m, int n, int k) {
-    if (m < 0 || n < 0 || k < 0) {
-        throw std::invalid_argument("Matrix dimensions must be nonnegative");
-    }
-    const auto rows = static_cast<std::size_t>(m);
-    const auto cols = static_cast<std::size_t>(n);
-    const auto inner = static_cast<std::size_t>(k);
-    if (a.size() != rows * inner || b.size() != inner * cols) {
-        throw std::invalid_argument("Matrix dimensions do not match vector sizes");
-    }
-
-    // A separate result also allows res to refer to a or b.
-    std::vector<float> result(rows * cols, 0.0f);
-    for (std::size_t row = 0; row < rows; ++row) {
-        for (std::size_t col = 0; col < cols; ++col) {
-            float sum = 0.0f;
-            for (std::size_t s = 0; s < inner; ++s) {
-                sum = std::fma(a[row * inner + s] , b[s * cols + col], sum);
-            }
-            result[row * cols + col] = sum;
-        }
-    }
-    res.swap(result);
-}
-
 int main(int argc, char* argvs[]){
     printDeviceProps();
     constexpr size_t size_m = 2048;
@@ -133,30 +106,10 @@ int main(int argc, char* argvs[]){
     CUDA_CHECK(cudaFree(device_b));
     CUDA_CHECK(cudaFree(device_c));
 
-    std::vector<float> cpu_res;
     if(argc > 2 && !strcmp(argvs[2], "cpu")){
-        const auto cpu_start = std::chrono::steady_clock::now();
-        matmul(a, b, cpu_res, size_m, size_n, size_k);
-        const auto cpu_stop = std::chrono::steady_clock::now();
-        const double cpu_ms =
-            std::chrono::duration<double, std::milli>(cpu_stop - cpu_start).count();
-        std::printf("CPU matmul: %.3f ms (includes result allocation)\n", cpu_ms);
-        if (gpu_avg_ms > 0.0) {
-            std::printf("CPU time / GPU kernel time: %.2fx\n", cpu_ms / gpu_avg_ms);
-        }
-        constexpr double eps = 1e-8;
-        for (std::size_t i = 0; i < res.size(); ++i) {
-            const double diff = std::fabs(static_cast<double>(res[i]) - cpu_res[i]);
-            if (!std::isfinite(res[i]) || !std::isfinite(cpu_res[i]) || diff > eps) {
-                std::fprintf(stderr,
-                            "FAIL at [%zu, %zu]: GPU=%.9g, CPU=%.9g, "
-                            "abs_error=%.17g (eps=%.1e)\n",
-                            i / size_m, i % size_n, res[i], cpu_res[i], diff, eps);
-                return EXIT_FAILURE;
-            }
-        }
-        std::printf("PASS: all %zu elements match CPU results (eps=%.1e)\n",
-                    res.size(), eps);
+        const auto cpu_result = reference_matmul(a, b, size_m, size_n, size_k, gpu_avg_ms);
+        const bool matches = verify_matmul(res, cpu_result, size_m, size_n);
+        return matches ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
 }

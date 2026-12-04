@@ -14,6 +14,7 @@
 #include <tuple>
 #include <functional>
 #include <ctime>
+#include <span>
 
 // Report the exact CUDA call and source line if an experiment fails.
 #define CUDA_CHECK(call)                                                        \
@@ -41,4 +42,17 @@ __device__ __forceinline__ constexpr int cdiv_device(int a, int b){
 void printDeviceProps();
 
 std::tuple<float, float> kernelTimer(std::function<void()> kernel, int repeats, std::function<void()> = {});
+
+enum class MatrixLayout { RowMajor, ColumnMajor };
+
+// Compute a packed FP32 reference for C(M, N) = A(M, K) * B(K, N).
+std::vector<float> reference_matmul(std::span<const float> a, std::span<const float> b,
+                                    int m, int n, int k, float gpu_avg_ms = 0.0f,
+                                    MatrixLayout a_layout = MatrixLayout::RowMajor,
+                                    MatrixLayout b_layout = MatrixLayout::RowMajor,
+                                    MatrixLayout c_layout = MatrixLayout::RowMajor);
+
+// Compare two packed M-by-N host matrices with the same layout.
+bool verify_matmul(std::span<const float> gpu_result, std::span<const float> cpu_result,
+                   int m, int n, MatrixLayout layout = MatrixLayout::RowMajor);
 

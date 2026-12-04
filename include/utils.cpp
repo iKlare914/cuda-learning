@@ -1,5 +1,7 @@
 #include "utils.hpp"
 
+#include <cstddef>
+
 void printDeviceProps(){
     cudaDeviceProp deviceProp;
     CUDA_CHECK(cudaGetDeviceProperties(&deviceProp, 0));
@@ -39,4 +41,36 @@ std::tuple<float, float> kernelTimer(std::function<void()> kernel, int repeats, 
     std::printf("GPU kernel: %.5f ms (average of %d runs, excludes transfers)\n",
                 gpu_avg_ms, repeats);
     return std::make_tuple(gpu_ms, gpu_avg_ms);
+}
+
+bool verify_matmul(std::span<const float> gpu_result, std::span<const float> cpu_result,
+                   int m, int n, MatrixLayout layout) {
+    if (m < 0 || n < 0) {
+        throw std::invalid_argument("Matrix dimensions must be nonnegative");
+    }
+    const auto rows = static_cast<std::size_t>(m);
+    const auto cols = static_cast<std::size_t>(n);
+    if (gpu_result.size() != rows * cols || cpu_result.size() != rows * cols) {
+        throw std::invalid_argument("Matrix dimensions do not match result sizes");
+    }
+
+    const bool row_major = layout == MatrixLayout::RowMajor;
+    constexpr double eps = 1e-8;
+    for (std::size_t i = 0; i < cpu_result.size(); ++i) {
+        const double gpu_value = gpu_result[i];
+        const double cpu_value = cpu_result[i];
+        const double diff = std::fabs(gpu_value - cpu_value);
+        if (!std::isfinite(gpu_value) || !std::isfinite(cpu_value) || diff > eps) {
+            const std::size_t row = row_major ? i / cols : i % rows;
+            const std::size_t col = row_major ? i % cols : i / rows;
+            std::fprintf(stderr,
+                         "FAIL at [%zu, %zu]: GPU=%.9g, CPU=%.9g, "
+                         "abs_error=%.17g (eps=%.1e)\n",
+                         row, col, gpu_value, cpu_value, diff, eps);
+            return false;
+        }
+    }
+    std::printf("PASS: all %zu elements match CPU results (eps=%.1e)\n",
+                cpu_result.size(), eps);
+    return true;
 }
