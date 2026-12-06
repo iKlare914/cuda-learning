@@ -274,7 +274,7 @@ int main(int argc, char* argvs[]) {
 
     thrust::host_vector<TA> h_A(m*k);
     thrust::host_vector<TB> h_B(n*k);
-    thrust::host_vector<TC> h_C(m*n), res(m*n);
+    thrust::host_vector<TC> h_C(m*n);
 
     dataGen<TA>(h_A, m*k);
     dataGen<TB>(h_B, n*k);
@@ -288,6 +288,20 @@ int main(int argc, char* argvs[]) {
         gemm_host(m, n, k, d_A.data().get(), d_B.data().get(), d_C.data().get(), alpha, beta, use_tn, 0);
     };
 
-    kernelTimer(launch_kernel, repeats);
+    const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer(launch_kernel, repeats);
     CUTE_CHECK_LAST();
+
+    if (cpu_test) {
+        const thrust::host_vector<TC> res = d_C;
+        const auto a_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
+        // CuTe views B as (N, K). The CPU reference uses logical B(K, N).
+        const auto b_layout = use_tn ? MatrixLayout::ColumnMajor : MatrixLayout::RowMajor;
+        constexpr auto c_layout = MatrixLayout::ColumnMajor;
+        const auto cpu_result = reference_matmul({h_A.data(), h_A.size()},
+                                                {h_B.data(), h_B.size()},
+                                                m, n, k, gpu_avg_ms, a_layout, b_layout, c_layout);
+        const bool matches = verify_matmul({res.data(), res.size()}, cpu_result, m, n, c_layout);
+        return matches ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
 }
