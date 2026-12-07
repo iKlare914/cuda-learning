@@ -172,6 +172,14 @@ void gemm_nt(int m, int n, int k,
     auto bN = _128{};
     auto bK = _16{};
 
+    // check for alignment (at lease 128B for all, no extra offset calculation when 1024B for 128B swizzle, 512B for 64B swizzle , 256B for 32B swizzle)
+    static_assert(ASmemAlignment % 128 == 0);
+    static_assert(BSmemAlignment % 128 == 0);
+    // check for tma dim requirement (element num < 256 for all dims)
+    static_assert(bM < 256);
+    static_assert(bK < 256);
+    static_assert(bN < 256);
+
     auto cta_tiler = make_tile(bM, bN, bK);
 
     auto sA_layout = make_layout(make_shape(bM, bK)); // LayoutLeft
@@ -182,6 +190,7 @@ void gemm_nt(int m, int n, int k,
     auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
     auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
     auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout);
+    // 8 x 32 = 256 threads
     TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 16x8x16 MMA, 16x on M, 8x on N, 16x on K
     dim3 gridDim(cdiv(M, bM), cdiv(N, bN));
     dim3 blockDim(size(tile_mma_C));
@@ -216,6 +225,14 @@ void gemm_tn(int m, int n, int k,
     auto bN = _128{};
     auto bK = _16{};
 
+    // check for alignment (at lease 128B for all, no extra offset calculation when 1024B for 128B swizzle, 512B for 64B swizzle , 256B for 32B swizzle)
+    static_assert(ASmemAlignment % 128 == 0);
+    static_assert(BSmemAlignment % 128 == 0);
+    // check for tma dim requirement (element num < 256 for all dims)
+    static_assert(bM < 256);
+    static_assert(bK < 256);
+    static_assert(bN < 256);
+    
     auto cta_tiler = make_tile(bM, bN, bK);
 
     auto sA_layout = make_layout(make_shape(bM, bK), LayoutRight{}); // LayoutRight
@@ -225,6 +242,7 @@ void gemm_tn(int m, int n, int k,
     auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
     auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
     auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout);
+    // 8 x 32 = 256 threads
     TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 16x8x16 MMA, 16x on M, 8x on N, 16x on K
     dim3 gridDim(cdiv(M, bM), cdiv(N, bN));
     dim3 blockDim(size(tile_mma_C));

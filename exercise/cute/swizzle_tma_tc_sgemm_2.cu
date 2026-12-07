@@ -1,0 +1,365 @@
+/*
+0 bank conflicts
+*/
+#include <utils.hpp>
+#include <cstdlib>
+#include <cstdio>
+#include <iostream>
+#include <cassert>
+#include <vector>
+
+#include <thrust/host_vector.h>
+#include <thrust/device_vector.h>
+
+#include <cute/tensor.hpp>
+#include <cute/arch/mma_sm80.hpp>
+#include <cute/pointer_flagged.hpp>
+
+template<typename ElementType, typename SmemLayout, int alignment = 128>
+struct SharedStorage {
+    alignas(alignment) cute::ArrayEngine<ElementType, cute::cosize_v<SmemLayout>> smem;
+    alignas(16) cute::uint64_t tma_load_mbar;
+};
+
+template <int stages, int A_alignment, int B_alignment,
+          class ProblemShape, class CtaTiler,
+          class TA, class AStride, class ASmemLayout, class ATMACopy,
+          class TB, class BStride, class BSmemLayout, class BTMACopy,
+          class TC, class CStride, class CSmemLayout, class CTileMMA,
+          class Alpha, class Beta>
+__global__ __launch_bounds__(decltype(size(CTileMMA{}))::value)
+void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
+                 const TA* tA, AStride dA, ASmemLayout sA_layout, CUTE_GRID_CONSTANT ATMACopy const tma_copy_A,
+                 const TB* tB, BStride dB, BSmemLayout sB_layout, CUTE_GRID_CONSTANT BTMACopy const tma_copy_B,
+                 TC* tC, CStride dC, CSmemLayout sC_layout, CTileMMA tile_mma_C,
+                 Alpha alpha, Beta beta)
+{
+    using namespace cute;
+    static_assert(stages > 0);
+    CUTE_STATIC_ASSERT_V(rank(shape_MNK) == _3{}); // (M, N, K)
+    CUTE_STATIC_ASSERT_V(rank(cta_tiler) == _3{}); // (BLK_M, BLK_N, BLK_K)
+
+    static_assert(is_static<ASmemLayout>::value);
+    static_assert(is_static<BSmemLayout>::value);
+    static_assert(is_static<CSmemLayout>::value);
+
+    CUTE_STATIC_ASSERT_V(size<0>(ASmemLayout{}) == size<0>(cta_tiler));
+    CUTE_STATIC_ASSERT_V(size<1>(ASmemLayout{}) == size<2>(cta_tiler));
+    CUTE_STATIC_ASSERT_V(size<0>(BSmemLayout{}) == size<1>(cta_tiler));
+    CUTE_STATIC_ASSERT_V(size<1>(BSmemLayout{}) == size<2>(cta_tiler));
+    CUTE_STATIC_ASSERT_V(size<0>(CSmemLayout{}) == size<0>(cta_tiler));
+    CUTE_STATIC_ASSERT_V(size<1>(CSmemLayout{}) == size<1>(cta_tiler));
+
+    // make sure stride is compatible to shape of matrices
+    CUTE_STATIC_ASSERT_V(congruent(select<0, 2>(shape_MNK), dA));
+    CUTE_STATIC_ASSERT_V(congruent(select<1, 2>(shape_MNK), dB));
+    CUTE_STATIC_ASSERT_V(congruent(select<0, 1>(shape_MNK), dC));
+
+    // make tensors
+    // TMA requires special handling of strides to deal with coord codomain mapping
+    // Represent the full tensors -- get these from TMA
+    Tensor mA = tma_copy_A.get_tma_tensor(select<0, 2>(shape_MNK)); // (M, K)
+    Tensor mB = tma_copy_B.get_tma_tensor(select<1, 2>(shape_MNK)); // (N, K)
+    Tensor mC = make_tensor(make_gmem_ptr(tC), select<0, 1>(shape_MNK), dC); // (M, N)
+
+    // get tile for each block
+    auto coord = make_coord(blockIdx.x, blockIdx.y, _); // (blockIdx.x, blockIdx.y) -> (m, n) 
+    Tensor gA = local_tile(mA, cta_tiler, coord, Step<_1, X, _1>{}); // (BLK_M, BLK_K, k) , k = K / BLK_K
+    Tensor gB = local_tile(mB, cta_tiler, coord, Step< X, _1, _1>{}); // (BLK_N, BLK_K, k)
+    Tensor gC = local_tile(mC, cta_tiler, coord, Step<_1, _1, X>{}); // (BLK_M, BLK_N)
+    // prevent K loop smaller than stages
+    assert(size<2>(gA) >= stages);
+
+    auto cta_tma_a = tma_copy_A.get_slice(_0{}); // only one thread need tma slice
+    auto cta_tma_b = tma_copy_B.get_slice(_0{}); // only one thread need tma slice
+
+    __shared__ SharedStorage<TA, ASmemLayout, A_alignment> staged_sA[stages];
+    __shared__ SharedStorage<TB, BSmemLayout, B_alignment> staged_sB[stages];
+    auto stage_a = [&](int s) {
+        return make_tensor(make_smem_ptr(staged_sA[s].smem.begin()), sA_layout);
+    };
+    auto stage_b = [&](int s) {
+        return make_tensor(make_smem_ptr(staged_sB[s].smem.begin()), sB_layout);
+    };
+    decltype(cta_tma_a.partition_D(stage_a(0))) tAsA[stages]; // (TMA, TMA_M, TMA_K) * stages
+    decltype(cta_tma_b.partition_D(stage_b(0))) tBsB[stages]; // (TMA, TMA_N, TMA_K) * stages
+    Tensor tAgA = cta_tma_a.partition_S(gA); // (TMA, TMA_M, TMA_K, k)
+    Tensor tBgB = cta_tma_b.partition_S(gB); // (TMA, TMA_N, TMA_K, k)
+    // make tAsA and tBsB
+    #pragma unroll stages
+    for (int s = 0; s < stages; ++s) {
+        tAsA[s] = cta_tma_a.partition_D(stage_a(s)); // (TMA, TMA_M, TMA_N)
+        tBsB[s] = cta_tma_b.partition_D(stage_b(s)); // (TMA, TMA_N, TMA_K)
+    }
+
+    // prefill pipeline and init barriers
+    constexpr size_t kTmaTransactionBytes_a = size(tAsA[0]) * sizeof(TA);
+    constexpr size_t kTmaTransactionBytes_b = size(tBsB[0]) * sizeof(TB);
+    bool is_warp_zero = threadIdx.x / 32 == 0;
+    #pragma unroll stages
+    for (int s = 0; s < stages; ++s) {
+        // elect one thread in a block
+        if (is_warp_zero && elect_one_sync()) {
+            cute::uint64_t& mbar_a = staged_sA[s].tma_load_mbar;
+            cute::uint64_t& mbar_b = staged_sB[s].tma_load_mbar;
+            mbar_a = 0; mbar_b = 0;
+
+            initialize_barrier(mbar_a, 1);
+            initialize_barrier(mbar_b, 1);
+            set_barrier_transaction_bytes(mbar_a, kTmaTransactionBytes_a);
+            set_barrier_transaction_bytes(mbar_b, kTmaTransactionBytes_b);
+
+            // start tma copy
+            copy(tma_copy_A.with(mbar_a), tAgA(_, _, _, s), tAsA[s]);
+            copy(tma_copy_B.with(mbar_b), tBgB(_, _, _, s), tBsB[s]);
+            // barriers Phase 0 -> Phase 1 when completed
+        }
+    }
+
+    ThrMMA thr_mma = tile_mma_C.get_slice(threadIdx.x);
+    Tensor tCgC = thr_mma.partition_C(gC); // (MMA, MMA_M, MMA_N)
+    Tensor tCrC = thr_mma.make_fragment_C(tCgC); // (MMA, MMA_M, MMA_N) accumulator for tCgC
+
+    CUTE_STATIC_ASSERT_V(  shape(tCrC) ==   shape(tCgC));                // (MMA,MMA_M,MMA_N)
+    // CUTE_STATIC_ASSERT_V(size<1>(tCgC) == size<1>(tCsA));                // MMA_M
+    // CUTE_STATIC_ASSERT_V(size<2>(tCgC) == size<1>(tCsB));                // MMA_N
+    // CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCsB));                // MMA_K
+
+    clear(tCrC); // Clear register accumulator !!!!!
+    int phase_bit = 0;
+    auto K_TILE_MAX = size<2>(gA); // get loop num for K
+    __syncthreads(); // wait for barrier init
+    for (int k = 0, stage = 0, fetch_stage = stages; k < K_TILE_MAX; ++k, ++fetch_stage) {
+        Tensor tCsA = thr_mma.partition_A(stage_a(stage)); // (MMA, MMA_M, MMA_K)
+        Tensor tCsB = thr_mma.partition_B(stage_b(stage)); // (MMA, MMA_N, MMA_K)
+        wait_barrier(staged_sA[stage].tma_load_mbar, phase_bit); // fliped phase bit will reset pending arrive, so barrier update in fetch stage branch does not need a syncthread
+        wait_barrier(staged_sB[stage].tma_load_mbar, phase_bit);
+        gemm(tile_mma_C, tCsA, tCsB, tCrC);
+        __syncthreads(); // wait for tensor to be consumed by gemm
+        if (fetch_stage < K_TILE_MAX && is_warp_zero && elect_one_sync()) {
+            int s = fetch_stage % stages;
+            set_barrier_transaction_bytes(staged_sA[s].tma_load_mbar, kTmaTransactionBytes_a);
+            set_barrier_transaction_bytes(staged_sB[s].tma_load_mbar, kTmaTransactionBytes_b);
+            copy(tma_copy_A.with(staged_sA[s].tma_load_mbar), tAgA(_, _, _, fetch_stage), tAsA[s]);
+            copy(tma_copy_B.with(staged_sB[s].tma_load_mbar), tBgB(_, _, _, fetch_stage), tBsB[s]);
+        }
+        ++stage;
+        if (stage == stages) {
+            stage = 0;
+            phase_bit ^= 1;
+        }
+    }
+
+    // Epilouge
+    axpby(alpha, tCrC, beta, tCgC);
+}
+
+template <int stages, int ASmemAlignment, int BSmemAlignment, class ASwizzle, class BSwizzle,
+          class TA, class TB, class TC, class Alpha, class Beta>
+void gemm_nt(int m, int n, int k,
+             const TA* tA, const TB* tB, TC* tC,
+             Alpha alpha, Beta beta,
+             cudaStream_t stream = 0)
+{
+    using namespace cute;
+    auto M = int(m);
+    auto N = int(n);
+    auto K = int(k); 
+
+    auto problem_shape = make_shape(M, N, K);
+
+    auto dA = make_stride(_1{}, M);
+    auto dB = make_stride(_1{}, N);
+    auto dC = make_stride(_1{}, M);
+
+    auto bM = _64{};
+    auto bN = _64{};
+    auto bK = _64{};
+    // The innermost TMA box dimension must fit in the swizzle width.
+    static_assert(bM * sizeof(TA) <= (16u << ASwizzle::num_bits));
+    static_assert(bN * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    static_assert(ASmemAlignment % 128 == 0);
+    static_assert(BSmemAlignment % 128 == 0);
+    // check for tma dim requirement (element num < 256 for all dims)
+    static_assert(bM < 256);
+    static_assert(bK < 256);
+    static_assert(bN < 256);
+
+    auto cta_tiler = make_tile(bM, bN, bK);
+
+    auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
+                                 make_layout(make_shape(bM, bK), LayoutLeft{}));
+    auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
+                                 make_layout(make_shape(bN, bK), LayoutLeft{}));
+    auto sC_layout = make_layout(make_shape(bM, bN));
+
+    auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(M, K), dA));
+    auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
+    auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
+    auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout);
+    // 8 x 32 = 256 threads
+    TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 16x8x16 MMA, 16x on M, 8x on N, 16x on K
+    dim3 gridDim(cdiv(M, bM), cdiv(N, bN));
+    dim3 blockDim(size(tile_mma_C));
+    gemm_device<stages, ASmemAlignment, BSmemAlignment><<<gridDim, blockDim, 0, stream>>>(
+        problem_shape, cta_tiler,
+        tA, dA, sA_layout, tma_copy_A,
+        tB, dB, sB_layout, tma_copy_B,
+        tC, dC, sC_layout, tile_mma_C,
+        alpha, beta
+    );
+}
+
+template <int stages, int ASmemAlignment, int BSmemAlignment, class ASwizzle, class BSwizzle,
+          class TA, class TB, class TC, class Alpha, class Beta>
+void gemm_tn(int m, int n, int k,
+             const TA* tA, const TB* tB, TC* tC,
+             Alpha alpha, Beta beta,
+             cudaStream_t stream = 0)
+{
+    using namespace cute;
+    auto M = int(m);
+    auto N = int(n);
+    auto K = int(k); 
+
+    auto problem_shape = make_shape(M, N, K);
+
+    auto dA = make_stride(K, _1{});
+    auto dB = make_stride(K, _1{});
+    auto dC = make_stride(_1{}, M);
+
+    auto bM = _64{};
+    auto bN = _64{};
+    auto bK = _64{};
+
+    // The innermost TMA box dimension must fit in the swizzle width.
+    static_assert(bK * sizeof(TA) <= (16u << ASwizzle::num_bits));
+    static_assert(bK * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    static_assert(ASmemAlignment % 128 == 0);
+    static_assert(BSmemAlignment % 128 == 0);
+    // check for tma dim requirement (element num < 256 for all dims)
+    static_assert(bM < 256);
+    static_assert(bK < 256);
+    static_assert(bN < 256);
+    
+    auto cta_tiler = make_tile(bM, bN, bK);
+
+    auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
+                                 make_layout(make_shape(bM, bK), LayoutRight{}));
+    auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
+                                 make_layout(make_shape(bN, bK), LayoutRight{}));
+    auto sC_layout = make_layout(make_shape(bM, bN));
+    auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(M, K), dA));
+    auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
+    auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
+    auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout);
+    // 8 x 32 = 256 threads
+    TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 16x8x16 MMA, 16x on M, 8x on N, 16x on K
+    dim3 gridDim(cdiv(M, bM), cdiv(N, bN));
+    dim3 blockDim(size(tile_mma_C));
+    gemm_device<stages, ASmemAlignment, BSmemAlignment><<<gridDim, blockDim, 0, stream>>>(
+        problem_shape, cta_tiler,
+        tA, dA, sA_layout, tma_copy_A,
+        tB, dB, sB_layout, tma_copy_B,
+        tC, dC, sC_layout, tile_mma_C,
+        alpha, beta
+    );
+}
+
+template<class T>
+void dataGen(thrust::host_vector<T> &vec, int n) {
+    for(int i = 0; i < n; ++i) {
+        vec[i] = (T)((float)((rand() % 10000) + 1) / 10000.0f);
+    }
+
+}
+
+template <class ASwizzle, class BSwizzle, class TA, class TB, class TC,
+          class Alpha, class Beta>
+void gemm_host(int m, int n, int k,
+             const TA* A, const TB* B, TC* C,
+             Alpha alpha, Beta beta, bool use_tn,
+             cudaStream_t stream = 0)
+{
+    static_assert(ASwizzle::num_base == 4 && BSwizzle::num_base == 4,
+                  "Expected 16-byte TMA swizzle atoms");
+    constexpr int stages = 2;
+    constexpr int ASmemAlignment = 128;
+    constexpr int BSmemAlignment = 128;
+    if (use_tn) {
+        gemm_tn<stages, ASmemAlignment, BSmemAlignment, ASwizzle, BSwizzle>(m, n, k,
+                A, B, C,
+                alpha, beta, stream);
+    } else {
+        gemm_nt<stages, ASmemAlignment, BSmemAlignment, ASwizzle, BSwizzle>(m, n, k,
+                A, B, C,
+                alpha, beta, stream);
+    }
+}
+
+int main(int argc, char* argvs[]) {
+    printDeviceProps();
+    int m, n, k;
+    std::cout << "M, N, K = \n";
+    std::cin >> m >> n >> k;
+    int repeats = 1;
+    bool cpu_test = false;
+    bool use_tn = false;
+    if (argc > 1) {
+        repeats = atoi(argvs[1]);
+    }
+    if (argc > 2 && strcmp(argvs[2], "tn") == 0) {
+        use_tn = true;
+    }
+
+    if (argc > 3 && strcmp(argvs[3], "cpu") == 0) {
+        cpu_test = true;
+    }
+
+    using TA = cutlass::bfloat16_t;
+    using TB = cutlass::bfloat16_t;
+    using TC = float;
+    using Alpha = float;
+    using Beta = float;
+
+    Alpha alpha = 1.0f;
+    Beta beta = 0.0f;
+
+    thrust::host_vector<TA> h_A(m*k);
+    thrust::host_vector<TB> h_B(n*k);
+    thrust::host_vector<TC> h_C(m*n);
+
+    dataGen<TA>(h_A, m*k);
+    dataGen<TB>(h_B, n*k);
+    dataGen<TC>(h_C, m*n);
+
+    thrust::device_vector<TA> d_A = h_A;
+    thrust::device_vector<TB> d_B = h_B;
+    thrust::device_vector<TC> d_C = h_C;
+
+    auto launch_kernel = [&](){
+        // TMA and swizzled shared-memory pointers use byte addresses.
+        using Swizzle128B = cute::Swizzle<3, 4, 3>;
+        // using Swizzle64B = cute::Swizzle<2, 4, 3>;
+        gemm_host<Swizzle128B, Swizzle128B>(m, n, k, d_A.data().get(), d_B.data().get(),
+                                          d_C.data().get(), alpha, beta, use_tn, 0);
+    };
+
+    const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer(launch_kernel, repeats);
+    CUTE_CHECK_LAST();
+
+    if (cpu_test) {
+        const thrust::host_vector<TC> res = d_C;
+        const auto a_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
+        // CuTe views B as (N, K). The CPU reference uses logical B(K, N).
+        const auto b_layout = use_tn ? MatrixLayout::ColumnMajor : MatrixLayout::RowMajor;
+        constexpr auto c_layout = MatrixLayout::ColumnMajor;
+        const std::vector<float> a_cpu(h_A.begin(), h_A.end());
+        const std::vector<float> b_cpu(h_B.begin(), h_B.end());
+        const auto cpu_result = reference_matmul(a_cpu, b_cpu, m, n, k, gpu_avg_ms,
+                                                a_layout, b_layout, c_layout);
+        const bool matches = verify_matmul({res.data(), res.size()}, cpu_result, m, n, c_layout);
+        return matches ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
