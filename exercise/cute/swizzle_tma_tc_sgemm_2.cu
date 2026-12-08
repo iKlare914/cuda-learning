@@ -189,7 +189,8 @@ void gemm_nt(int m, int n, int k,
     static_assert(bK{} < 256);
 
     auto cta_tiler = make_tile(bM{}, bN{}, bK{});
-
+    
+    // smem_ptr_flag_bits<sizeof_bits_v<TA>> treat offset at byte level, otherwise it will be element level. However tma swizzle use byte level and accept M in [4, 5, 6]
     auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
                                  make_layout(make_shape(bM{}, bK{}), LayoutLeft{}));
     auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
@@ -251,6 +252,7 @@ void gemm_tn(int m, int n, int k,
 
     auto cta_tiler = make_tile(bM{}, bN{}, bK{});
 
+    // smem_ptr_flag_bits<sizeof_bits_v<TA>> treat offset at byte level, otherwise it will be element level. However tma swizzle use byte level and accept M in [4, 5, 6]
     auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
                                  make_layout(make_shape(bM{}, bK{}), LayoutRight{}));
     auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
