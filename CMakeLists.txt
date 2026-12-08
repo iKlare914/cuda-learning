@@ -36,6 +36,16 @@ if(ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
 
+    find_program(CUDA_LOG_BASH NAMES bash)
+    find_program(CUDA_LOG_CXXFILT NAMES c++filt)
+    if(CUDA_LOG_BASH AND CUDA_LOG_CXXFILT)
+        list(PREPEND CMAKE_CUDA_COMPILER_LAUNCHER
+            "${CUDA_LOG_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/demangle_cuda_output.sh"
+            "${CUDA_LOG_CXXFILT}"
+        )
+    endif()
+
     add_library(matmul_reference STATIC include/matmul_reference.cu)
     target_include_directories(matmul_reference PRIVATE "${PROJECT_SOURCE_DIR}/include")
     # Find the vendored CUTLASS utilities without shadowing system headers.
