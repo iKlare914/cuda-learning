@@ -53,6 +53,8 @@ std::vector<float> reference_matmul(std::span<const float> a, std::span<const fl
                                     MatrixLayout c_layout = MatrixLayout::RowMajor);
 
 // Compare two packed M-by-N host matrices with the same layout.
+// Each element allows an absolute error of atol + rtol * abs(cpu_result[i]).
 bool verify_matmul(std::span<const float> gpu_result, std::span<const float> cpu_result,
-                   int m, int n, MatrixLayout layout = MatrixLayout::RowMajor);
+                   int m, int n, MatrixLayout layout = MatrixLayout::RowMajor,
+                   double atol = 1e-8, double rtol = 0.0);
 

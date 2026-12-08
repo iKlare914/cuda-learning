@@ -44,7 +44,7 @@ std::tuple<float, float> kernelTimer(std::function<void()> kernel, int repeats, 
 }
 
 bool verify_matmul(std::span<const float> gpu_result, std::span<const float> cpu_result,
-                   int m, int n, MatrixLayout layout) {
+                   int m, int n, MatrixLayout layout, double atol, double rtol) {
     if (m < 0 || n < 0) {
         throw std::invalid_argument("Matrix dimensions must be nonnegative");
     }
@@ -53,24 +53,27 @@ bool verify_matmul(std::span<const float> gpu_result, std::span<const float> cpu
     if (gpu_result.size() != rows * cols || cpu_result.size() != rows * cols) {
         throw std::invalid_argument("Matrix dimensions do not match result sizes");
     }
+    if (!std::isfinite(atol) || !std::isfinite(rtol) || atol < 0.0 || rtol < 0.0) {
+        throw std::invalid_argument("Matrix comparison tolerances must be finite and nonnegative");
+    }
 
     const bool row_major = layout == MatrixLayout::RowMajor;
-    constexpr double eps = 1e-8;
     for (std::size_t i = 0; i < cpu_result.size(); ++i) {
         const double gpu_value = gpu_result[i];
         const double cpu_value = cpu_result[i];
         const double diff = std::fabs(gpu_value - cpu_value);
-        if (!std::isfinite(gpu_value) || !std::isfinite(cpu_value) || diff > eps) {
+        const double allowed_error = atol + rtol * std::fabs(cpu_value);
+        if (!std::isfinite(gpu_value) || !std::isfinite(cpu_value) || diff > allowed_error) {
             const std::size_t row = row_major ? i / cols : i % rows;
             const std::size_t col = row_major ? i % cols : i / rows;
             std::fprintf(stderr,
                          "FAIL at [%zu, %zu]: GPU=%.9g, CPU=%.9g, "
-                         "abs_error=%.17g (eps=%.1e)\n",
-                         row, col, gpu_value, cpu_value, diff, eps);
+                         "abs_error=%.17g, allowed_error=%.17g\n",
+                         row, col, gpu_value, cpu_value, diff, allowed_error);
             return false;
         }
     }
-    std::printf("PASS: all %zu elements match CPU results (eps=%.1e)\n",
-                cpu_result.size(), eps);
+    std::printf("PASS: all %zu elements match CPU results (atol=%.9g, rtol=%.9g)\n",
+                cpu_result.size(), atol, rtol);
     return true;
 }

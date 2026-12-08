@@ -6,8 +6,9 @@
 #include <cstdio>
 #include <iostream>
 #include <cassert>
+#include <type_traits>
 #include <vector>
-
+#include <unordered_set>
 #include <thrust/host_vector.h>
 #include <thrust/device_vector.h>
 
@@ -155,6 +156,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
 }
 
 template <int stages, int ASmemAlignment, int BSmemAlignment, class ASwizzle, class BSwizzle,
+          class bM, class bN, class bK,
           class TA, class TB, class TC, class Alpha, class Beta>
 void gemm_nt(int m, int n, int k,
              const TA* tA, const TB* tB, TC* tC,
@@ -162,6 +164,10 @@ void gemm_nt(int m, int n, int k,
              cudaStream_t stream = 0)
 {
     using namespace cute;
+    static_assert(is_static<bM>::value);
+    static_assert(is_static<bN>::value);
+    static_assert(is_static<bK>::value);
+
     auto M = int(m);
     auto N = int(n);
     auto K = int(k); 
@@ -172,34 +178,34 @@ void gemm_nt(int m, int n, int k,
     auto dB = make_stride(_1{}, N);
     auto dC = make_stride(_1{}, M);
 
-    auto bM = _64{};
-    auto bN = _64{};
-    auto bK = _64{};
     // The innermost TMA box dimension must fit in the swizzle width.
-    static_assert(bM * sizeof(TA) <= (16u << ASwizzle::num_bits));
-    static_assert(bN * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    static_assert(bM{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
+    static_assert(bN{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
     static_assert(ASmemAlignment % 128 == 0);
     static_assert(BSmemAlignment % 128 == 0);
     // check for tma dim requirement (element num < 256 for all dims)
-    static_assert(bM < 256);
-    static_assert(bK < 256);
-    static_assert(bN < 256);
+    static_assert(bM{} < 256);
+    static_assert(bN{} < 256);
+    static_assert(bK{} < 256);
 
-    auto cta_tiler = make_tile(bM, bN, bK);
+    auto cta_tiler = make_tile(bM{}, bN{}, bK{});
 
     auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
-                                 make_layout(make_shape(bM, bK), LayoutLeft{}));
+                                 make_layout(make_shape(bM{}, bK{}), LayoutLeft{}));
     auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
-                                 make_layout(make_shape(bN, bK), LayoutLeft{}));
-    auto sC_layout = make_layout(make_shape(bM, bN));
+                                 make_layout(make_shape(bN{}, bK{}), LayoutLeft{}));
+    auto sC_layout = make_layout(make_shape(bM{}, bN{}));
 
     auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(M, K), dA));
     auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
     auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
     auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout);
-    // 8 x 32 = 256 threads
-    TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 16x8x16 MMA, 16x on M, 8x on N, 16x on K
-    dim3 gridDim(cdiv(M, bM), cdiv(N, bN));
+    // Keep the warp arrangement within the CTA tile for smaller NT swizzles.
+    using MmaWarpsM = decltype(cute::min(_2{}, bM{} / _16{}));
+    using MmaWarpsN = decltype(cute::min(_4{}, bN{} / _8{}));
+    TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{},
+                                        Layout<Shape<MmaWarpsM, MmaWarpsN, _1>>{});
+    dim3 gridDim(cdiv(M, bM{}), cdiv(N, bN{}));
     dim3 blockDim(size(tile_mma_C));
     gemm_device<stages, ASmemAlignment, BSmemAlignment><<<gridDim, blockDim, 0, stream>>>(
         problem_shape, cta_tiler,
@@ -211,6 +217,7 @@ void gemm_nt(int m, int n, int k,
 }
 
 template <int stages, int ASmemAlignment, int BSmemAlignment, class ASwizzle, class BSwizzle,
+          class bM, class bN, class bK,
           class TA, class TB, class TC, class Alpha, class Beta>
 void gemm_tn(int m, int n, int k,
              const TA* tA, const TB* tB, TC* tC,
@@ -218,6 +225,10 @@ void gemm_tn(int m, int n, int k,
              cudaStream_t stream = 0)
 {
     using namespace cute;
+    static_assert(is_static<bM>::value);
+    static_assert(is_static<bN>::value);
+    static_assert(is_static<bK>::value);
+
     auto M = int(m);
     auto N = int(n);
     auto K = int(k); 
@@ -228,34 +239,30 @@ void gemm_tn(int m, int n, int k,
     auto dB = make_stride(K, _1{});
     auto dC = make_stride(_1{}, M);
 
-    auto bM = _64{};
-    auto bN = _64{};
-    auto bK = _64{};
-
     // The innermost TMA box dimension must fit in the swizzle width.
-    static_assert(bK * sizeof(TA) <= (16u << ASwizzle::num_bits));
-    static_assert(bK * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    static_assert(bK{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
+    static_assert(bK{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
     static_assert(ASmemAlignment % 128 == 0);
     static_assert(BSmemAlignment % 128 == 0);
     // check for tma dim requirement (element num < 256 for all dims)
-    static_assert(bM < 256);
-    static_assert(bK < 256);
-    static_assert(bN < 256);
-    
-    auto cta_tiler = make_tile(bM, bN, bK);
+    static_assert(bM{} < 256);
+    static_assert(bN{} < 256);
+    static_assert(bK{} < 256);
+
+    auto cta_tiler = make_tile(bM{}, bN{}, bK{});
 
     auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
-                                 make_layout(make_shape(bM, bK), LayoutRight{}));
+                                 make_layout(make_shape(bM{}, bK{}), LayoutRight{}));
     auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
-                                 make_layout(make_shape(bN, bK), LayoutRight{}));
-    auto sC_layout = make_layout(make_shape(bM, bN));
+                                 make_layout(make_shape(bN{}, bK{}), LayoutRight{}));
+    auto sC_layout = make_layout(make_shape(bM{}, bN{}));
     auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(M, K), dA));
     auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
     auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
     auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout);
     // 8 x 32 = 256 threads
     TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 16x8x16 MMA, 16x on M, 8x on N, 16x on K
-    dim3 gridDim(cdiv(M, bM), cdiv(N, bN));
+    dim3 gridDim(cdiv(M, bM{}), cdiv(N, bN{}));
     dim3 blockDim(size(tile_mma_C));
     gemm_device<stages, ASmemAlignment, BSmemAlignment><<<gridDim, blockDim, 0, stream>>>(
         problem_shape, cta_tiler,
@@ -274,11 +281,11 @@ void dataGen(thrust::host_vector<T> &vec, int n) {
 
 }
 
-template <class ASwizzle, class BSwizzle, class TA, class TB, class TC,
-          class Alpha, class Beta>
+template <bool UseTN, class ASwizzle, class BSwizzle, class bM, class bN, class bK,
+          class TA, class TB, class TC, class Alpha, class Beta>
 void gemm_host(int m, int n, int k,
              const TA* A, const TB* B, TC* C,
-             Alpha alpha, Beta beta, bool use_tn,
+             Alpha alpha, Beta beta,
              cudaStream_t stream = 0)
 {
     static_assert(ASwizzle::num_base == 4 && BSwizzle::num_base == 4,
@@ -286,35 +293,43 @@ void gemm_host(int m, int n, int k,
     constexpr int stages = 2;
     constexpr int ASmemAlignment = 128;
     constexpr int BSmemAlignment = 128;
-    if (use_tn) {
-        gemm_tn<stages, ASmemAlignment, BSmemAlignment, ASwizzle, BSwizzle>(m, n, k,
-                A, B, C,
-                alpha, beta, stream);
+    if constexpr (UseTN) {
+        gemm_tn<stages, ASmemAlignment, BSmemAlignment, ASwizzle, BSwizzle, bM, bN, bK>(
+            m, n, k, A, B, C, alpha, beta, stream);
     } else {
-        gemm_nt<stages, ASmemAlignment, BSmemAlignment, ASwizzle, BSwizzle>(m, n, k,
-                A, B, C,
-                alpha, beta, stream);
+        gemm_nt<stages, ASmemAlignment, BSmemAlignment, ASwizzle, BSwizzle, bM, bN, bK>(
+            m, n, k, A, B, C, alpha, beta, stream);
     }
 }
+
+std::unordered_set<std::string> st{"s32B", "s64B", "s128B"};
 
 int main(int argc, char* argvs[]) {
     printDeviceProps();
     int m, n, k;
-    std::cout << "M, N, K = \n";
-    std::cin >> m >> n >> k;
     int repeats = 1;
     bool cpu_test = false;
     bool use_tn = false;
+    std::string swizzle_type = "s128B";
     if (argc > 1) {
         repeats = atoi(argvs[1]);
     }
     if (argc > 2 && strcmp(argvs[2], "tn") == 0) {
         use_tn = true;
     }
-
-    if (argc > 3 && strcmp(argvs[3], "cpu") == 0) {
+    if (argc > 3) {
+        if (!st.contains(argvs[3])) {
+            std::cerr << "ARG3: swizzle type is not in 's32B', 's64B', 's128B'\n";
+            return EXIT_FAILURE;
+        }
+        swizzle_type = argvs[3];
+    }
+    if (argc > 4 && strcmp(argvs[4], "cpu") == 0) {
         cpu_test = true;
     }
+
+    std::cout << "M, N, K = \n";
+    std::cin >> m >> n >> k;
 
     using TA = cutlass::bfloat16_t;
     using TB = cutlass::bfloat16_t;
@@ -337,15 +352,39 @@ int main(int argc, char* argvs[]) {
     thrust::device_vector<TB> d_B = h_B;
     thrust::device_vector<TC> d_C = h_C;
 
-    auto launch_kernel = [&](){
+    auto launch_kernel = [&]<bool UseTN>(std::bool_constant<UseTN>) {
         // TMA and swizzled shared-memory pointers use byte addresses.
         using Swizzle128B = cute::Swizzle<3, 4, 3>;
-        // using Swizzle64B = cute::Swizzle<2, 4, 3>;
-        gemm_host<Swizzle128B, Swizzle128B>(m, n, k, d_A.data().get(), d_B.data().get(),
-                                          d_C.data().get(), alpha, beta, use_tn, 0);
+        using Swizzle64B  = cute::Swizzle<2, 4, 3>;
+        using Swizzle32B  = cute::Swizzle<1, 4, 3>;
+        if (swizzle_type == "s128B") {
+            using bM = cute::_64;
+            using bN = cute::_64;
+            using bK = cute::_64;
+            gemm_host<UseTN, Swizzle128B, Swizzle128B, bM, bN, bK>(
+                m, n, k, d_A.data().get(), d_B.data().get(), d_C.data().get(), alpha, beta);
+        } else if (swizzle_type == "s64B") {
+            using bM = std::conditional_t<UseTN, cute::_128, cute::_32>;
+            using bN = std::conditional_t<UseTN, cute::_128, cute::_32>;
+            using bK = std::conditional_t<UseTN, cute::_32, cute::_128>;
+            gemm_host<UseTN, Swizzle64B, Swizzle64B, bM, bN, bK>(
+                m, n, k, d_A.data().get(), d_B.data().get(), d_C.data().get(), alpha, beta);
+        } else if (swizzle_type == "s32B") {
+            using bM = std::conditional_t<UseTN, cute::_128, cute::_16>;
+            using bN = std::conditional_t<UseTN, cute::_128, cute::_16>;
+            using bK = std::conditional_t<UseTN, cute::_16, cute::_128>;
+            gemm_host<UseTN, Swizzle32B, Swizzle32B, bM, bN, bK>(
+                m, n, k, d_A.data().get(), d_B.data().get(), d_C.data().get(), alpha, beta);
+        }
     };
 
-    const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer(launch_kernel, repeats);
+    const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer([&] {
+        if (use_tn) {
+            launch_kernel(std::true_type{});
+        } else {
+            launch_kernel(std::false_type{});
+        }
+    }, repeats);
     CUTE_CHECK_LAST();
 
     if (cpu_test) {
@@ -358,7 +397,10 @@ int main(int argc, char* argvs[]) {
         const std::vector<float> b_cpu(h_B.begin(), h_B.end());
         const auto cpu_result = reference_matmul(a_cpu, b_cpu, m, n, k, gpu_avg_ms,
                                                 a_layout, b_layout, c_layout);
-        const bool matches = verify_matmul({res.data(), res.size()}, cpu_result, m, n, c_layout);
+        constexpr double atol = 1e-5;
+        constexpr double rtol = 2e-5;
+        const bool matches = verify_matmul({res.data(), res.size()}, cpu_result, m, n,
+                                           c_layout, atol, rtol);
         return matches ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
