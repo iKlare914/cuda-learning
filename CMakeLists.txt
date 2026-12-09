@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+add_library(argparser STATIC include/argparser.cpp)
+target_include_directories(argparser PUBLIC "${PROJECT_SOURCE_DIR}/include")
+
 # ARGN contains all source files supplied after the target name.
 function(add_learning_executable target)
     add_executable(${target} ${ARGN} "${PROJECT_SOURCE_DIR}/include/utils.cpp") 
@@ -21,7 +24,7 @@ function(add_learning_executable target)
     )
     target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/include")
     target_link_libraries(${target} PRIVATE CUDA::cudart_static) # link static runtime libaray so that cpp files can use cuda runtime api functions
-    target_link_libraries(${target} PRIVATE matmul_reference)
+    target_link_libraries(${target} PRIVATE matmul_reference argparser)
 endfunction()
 
 option(ENABLE_CUDA "Build CUDA kernel experiments" ON)

@@ -1,3 +1,4 @@
+#include <argparser.hpp>
 #include <utils.hpp>
 #include <cstdlib>
 #include <cstdio>
@@ -244,24 +245,23 @@ void gemm_host(int m, int n, int k,
     }
 }
 
-int main(int argc, char* argvs[]) {
+int main(int argc, char* argv[]) {
+    int repeats = 1;
+    std::string layout = "nt";
+    bool cpu_test = false;
+    argparse::ArgumentParser parser("CuTe matrix multiplication benchmark. Enter M, N, and K on stdin.");
+    parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
+    parser.add_argument({"-l", "--layout", "layout"}, layout, "Input matrix layout.", {"nt", "tn"});
+    parser.add_flag({"-c", "--cpu", "mode"}, cpu_test, "Verify the GPU result against the CPU reference.", "cpu", "gpu");
+    if (const auto status = parser.parse_args(argc, argv)) {
+        return *status;
+    }
+
+    const bool use_tn = layout == "tn";
     printDeviceProps();
     int m, n, k;
     std::cout << "M, N, K = \n";
     std::cin >> m >> n >> k;
-    int repeats = 1;
-    bool cpu_test = false;
-    bool use_tn = false;
-    if (argc > 1) {
-        repeats = atoi(argvs[1]);
-    }
-    if (argc > 2 && strcmp(argvs[2], "tn") == 0) {
-        use_tn = true;
-    }
-
-    if (argc > 3 && strcmp(argvs[3], "cpu") == 0) {
-        cpu_test = true;
-    }
 
     using TA = float;
     using TB = float;

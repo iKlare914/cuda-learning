@@ -1,3 +1,4 @@
+#include <argparser.hpp>
 #include <utils.hpp>
 #include "cpu_attention.hpp"
 #include <math_constants.h>
@@ -308,19 +309,28 @@ __global__ void flash_attn(const float* __restrict__ q, const float* __restrict_
     }
 }
 
-int main(int argc, char* argvs[]) {
+int main(int argc, char* argv[]) {
+    int repeats = 10;
+    bool test_cpu = false;
+    int L = 4096;
+    argparse::ArgumentParser parser("FlashAttention 2 benchmark. Enter the kernel trait case on stdin.");
+    parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
+    parser.add_flag({"-c", "--cpu", "mode"}, test_cpu, "Verify the GPU result against the CPU reference.", "cpu", "gpu");
+    parser.add_argument({"-l", "--length", "length"}, L, "Sequence length (multiple of 32).", 1);
+    if (const auto status = parser.parse_args(argc, argv)) {
+        return *status;
+    }
+
+    if (L % 32 != 0) {
+        std::fprintf(stderr, "Sequence length must be a multiple of 32.\n");
+        return 2;
+    }
+
     // std::srand(std::time(nullptr));
     std::srand(42);
     printDeviceProps();
     // QKV [B, H, L, HD]
     constexpr const int B = 1, HD = 64, H = 8;
-    const bool test_cpu = argc > 2 && !std::strcmp(argvs[2], "cpu");
-    const int L = argc > 3 ? std::atoi(argvs[3]) : 4096;
-    const int repeats = argc > 1 ? std::atoi(argvs[1]) : 10;
-    if (L <= 0 || L % 32 != 0 || repeats <= 0) {
-        std::fprintf(stderr, "Usage: %s [positive repeats] [cpu|gpu] [L: positive multiple of 32]\n", argvs[0]);
-        return EXIT_FAILURE;
-    }
     size_t numel = (size_t)(B) * L * HD * H;
     size_t bytes = (size_t)(B) * L * HD * H * sizeof(float);
     std::vector<float> q(numel, 0), k(numel, 0), v(numel, 0), o(numel, 0), res(numel, 0), lsu(numel / HD, 0), res_lsu(numel / HD, 0);

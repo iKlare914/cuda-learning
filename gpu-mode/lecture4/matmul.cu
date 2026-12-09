@@ -1,3 +1,4 @@
+#include <argparser.hpp>
 #include <utils.hpp>
 #include <cuda_runtime.h>
 #include <iostream>
@@ -35,7 +36,16 @@ __global__ void tiled_matmul(const float* a, const float* b, float* c, const int
     }
 }
 
-int main(int argc, char* argvs[]){
+int main(int argc, char* argv[]) {
+    int repeats = 10;
+    bool cpu_test = false;
+    argparse::ArgumentParser parser("CUDA matrix multiplication benchmark. Enter the tile size on stdin.");
+    parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
+    parser.add_flag({"-c", "--cpu", "mode"}, cpu_test, "Verify the GPU result against the CPU reference.", "cpu", "gpu");
+    if (const auto status = parser.parse_args(argc, argv)) {
+        return *status;
+    }
+
     printDeviceProps();
     constexpr size_t size_m = 2048;
     constexpr size_t size_k = 1024;
@@ -98,7 +108,6 @@ int main(int argc, char* argvs[]){
         CUDA_CHECK(cudaGetLastError());
     };
 
-    const int repeats = argc > 1 ? std::atoi(argvs[1]) : 10;
     const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer(launch_kernel, repeats);
 
     CUDA_CHECK(cudaMemcpy(res.data(), device_c, bytes_c, cudaMemcpyDeviceToHost));
@@ -106,7 +115,7 @@ int main(int argc, char* argvs[]){
     CUDA_CHECK(cudaFree(device_b));
     CUDA_CHECK(cudaFree(device_c));
 
-    if(argc > 2 && !strcmp(argvs[2], "cpu")){
+    if (cpu_test) {
         const auto cpu_result = reference_matmul(a, b, size_m, size_n, size_k, gpu_avg_ms);
         const bool matches = verify_matmul(res, cpu_result, size_m, size_n);
         return matches ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -1,6 +1,7 @@
 /*
 0 bank conflicts
 */
+#include <argparser.hpp>
 #include <utils.hpp>
 #include <cstdlib>
 #include <cstdio>
@@ -8,7 +9,6 @@
 #include <cassert>
 #include <type_traits>
 #include <vector>
-#include <unordered_set>
 #include <thrust/host_vector.h>
 #include <thrust/device_vector.h>
 
@@ -304,32 +304,23 @@ void gemm_host(int m, int n, int k,
     }
 }
 
-std::unordered_set<std::string> st{"s32B", "s64B", "s128B"};
+int main(int argc, char* argv[]) {
+    int repeats = 1;
+    std::string layout = "nt";
+    bool cpu_test = false;
+    std::string swizzle_type = "s128B";
+    argparse::ArgumentParser parser("CuTe matrix multiplication benchmark. Enter M, N, and K on stdin.");
+    parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
+    parser.add_argument({"-l", "--layout", "layout"}, layout, "Input matrix layout.", {"nt", "tn"});
+    parser.add_argument({"-s", "--swizzle", "swizzle"}, swizzle_type, "Shared-memory swizzle.", {"s32B", "s64B", "s128B"});
+    parser.add_flag({"-c", "--cpu", "mode"}, cpu_test, "Verify the GPU result against the CPU reference.", "cpu", "gpu");
+    if (const auto status = parser.parse_args(argc, argv)) {
+        return *status;
+    }
 
-int main(int argc, char* argvs[]) {
+    const bool use_tn = layout == "tn";
     printDeviceProps();
     int m, n, k;
-    int repeats = 1;
-    bool cpu_test = false;
-    bool use_tn = false;
-    std::string swizzle_type = "s128B";
-    if (argc > 1) {
-        repeats = atoi(argvs[1]);
-    }
-    if (argc > 2 && strcmp(argvs[2], "tn") == 0) {
-        use_tn = true;
-    }
-    if (argc > 3) {
-        if (!st.contains(argvs[3])) {
-            std::cerr << "ARG3: swizzle type is not in 's32B', 's64B', 's128B'\n";
-            return EXIT_FAILURE;
-        }
-        swizzle_type = argvs[3];
-    }
-    if (argc > 4 && strcmp(argvs[4], "cpu") == 0) {
-        cpu_test = true;
-    }
-
     std::cout << "M, N, K = \n";
     std::cin >> m >> n >> k;
 

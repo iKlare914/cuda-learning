@@ -1,8 +1,9 @@
 /*
 LDSM GEMM with independently tiled TMA boxes
 */
-#define DEBUG 1
+#define DEBUG 0
 
+#include <argparser.hpp>
 #include <utils.hpp>
 #include <algorithm>
 #include <cstdlib>
@@ -11,7 +12,6 @@ LDSM GEMM with independently tiled TMA boxes
 #include <cassert>
 #include <type_traits>
 #include <vector>
-#include <unordered_set>
 #include <thrust/host_vector.h>
 #include <thrust/device_vector.h>
 
@@ -443,36 +443,25 @@ void dataGen(thrust::host_vector<T> &vec, int n) {
 
 }
 
-std::unordered_set<std::string> st{"s32B", "s64B", "s128B"};
-
-int main(int argc, char* argvs[]) {
-    printDeviceProps();
-    int m, n, k;
+int main(int argc, char* argv[]) {
     int repeats = 1;
+    std::string layout = "nt";
     bool cpu_test = false;
-    bool use_tn = false;
     bool use_prefetch = false;
     std::string swizzle_type = "s128B";
-    if (argc > 1) {
-        repeats = atoi(argvs[1]);
-    }
-    if (argc > 2 && strcmp(argvs[2], "tn") == 0) {
-        use_tn = true;
-    }
-    if (argc > 3 && atoi(argvs[3]) == 1) {
-        use_prefetch = true;
-    }
-    if (argc > 4) {
-        if (!st.contains(argvs[4])) {
-            std::cerr << "ARG3: swizzle type is not in 's32B', 's64B', 's128B'\n";
-            return EXIT_FAILURE;
-        }
-        swizzle_type = argvs[4];
-    }
-    if (argc > 5 && strcmp(argvs[5], "cpu") == 0) {
-        cpu_test = true;
+    argparse::ArgumentParser parser("CuTe matrix multiplication benchmark. Enter M, N, and K on stdin.");
+    parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
+    parser.add_argument({"-l", "--layout", "layout"}, layout, "Input matrix layout.", {"nt", "tn"});
+    parser.add_flag({"-p", "--prefetch", "prefetch"}, use_prefetch, "Prefetch TMA descriptors.");
+    parser.add_argument({"-s", "--swizzle", "swizzle"}, swizzle_type, "Shared-memory swizzle.", {"s32B", "s64B", "s128B"});
+    parser.add_flag({"-c", "--cpu", "mode"}, cpu_test, "Verify the GPU result against the CPU reference.", "cpu", "gpu");
+    if (const auto status = parser.parse_args(argc, argv)) {
+        return *status;
     }
 
+    const bool use_tn = layout == "tn";
+    printDeviceProps();
+    int m, n, k;
     std::cout << "M, N, K = \n";
     std::cin >> m >> n >> k;
 

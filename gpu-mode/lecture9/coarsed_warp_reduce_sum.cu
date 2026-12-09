@@ -1,6 +1,7 @@
 /*
 performance close to tiled coarsed reduce, but need less shared memory, whereas requires more registers
 */
+#include <argparser.hpp>
 #include <utils.hpp>
 #include <cuda_runtime.h>
 #include <numeric>
@@ -67,12 +68,20 @@ __global__ void reduce_sum(float* a, float* res, size_t n){
     }
 }
 
-int main(int argc, char** argvs){
+int main(int argc, char* argv[]) {
+    int repeats = 10;
+    bool branch_eff = true;
+    argparse::ArgumentParser parser("CUDA sum reduction benchmark. Enter the block size on stdin.");
+    parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
+    parser.add_argument({"-b", "--branch-eff", "branch_eff"}, branch_eff, "Select the branch-efficient kernel (1 or 0).");
+    if (const auto status = parser.parse_args(argc, argv)) {
+        return *status;
+    }
+
     printDeviceProps();
     float *device_a, *device_b;
     constexpr size_t bytes_a = size_t{256} * 1024 * 1024; // 256 MiB
     constexpr size_t n = bytes_a / sizeof(float);
-    int repeats = argc > 1 ? std::atoi(argvs[1]) : 10;
 
     CUDA_CHECK(cudaMalloc(&device_a, bytes_a));
     CUDA_CHECK(cudaMalloc(&device_b, 1 * sizeof(float)));
@@ -81,7 +90,6 @@ int main(int argc, char** argvs){
     float b = 0.0f, res = 0.0f;
     int block = 1;
     const int coarse_factor = 4;
-    const bool branch_eff = argc > 2 ? (std::atoi(argvs[2]) == 1) : true;
     std::printf("block size: \n");
     std::cin >> block;
     const int BLOCK = cdiv(block, coarse_factor);
