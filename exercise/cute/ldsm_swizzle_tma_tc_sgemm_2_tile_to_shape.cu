@@ -27,8 +27,7 @@ template<typename AElementType, typename BElementType, typename ASmemLayout, typ
 struct SharedStorage {
     alignas(alignment_A) cute::ArrayEngine<AElementType, aligned_smem_elements<AElementType, ASmemLayout, alignment_A>> Asmem;
     alignas(alignment_B) cute::ArrayEngine<BElementType, aligned_smem_elements<BElementType, BSmemLayout, alignment_B>> Bsmem;
-    alignas(16) cute::uint64_t Atma_load_mbar[stages];
-    alignas(16) cute::uint64_t Btma_load_mbar[stages];
+    alignas(16) cute::uint64_t tma_load_mbar[stages];
 };
 
 template <int stages, int A_alignment, int B_alignment, bool use_prefetch,
@@ -114,18 +113,15 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     for (int s = 0; s < stages; ++s) {
         // elect one thread in a block
         if (s < K_TILE_MAX && is_warp_zero && elect_one_sync()) {
-            cute::uint64_t& mbar_a = smem.Atma_load_mbar[s];
-            cute::uint64_t& mbar_b = smem.Btma_load_mbar[s];
-            mbar_a = 0; mbar_b = 0;
+            cute::uint64_t& mbar = smem.tma_load_mbar[s];
+            mbar = 0;
 
-            initialize_barrier(mbar_a, 1);
-            initialize_barrier(mbar_b, 1);
-            set_barrier_transaction_bytes(mbar_a, kTmaTransactionBytes_a);
-            set_barrier_transaction_bytes(mbar_b, kTmaTransactionBytes_b);
+            initialize_barrier(mbar, 1);
+            set_barrier_transaction_bytes(mbar, kTmaTransactionBytes_a + kTmaTransactionBytes_b);
 
             // start tma copy
-            copy(tma_copy_A.with(mbar_a), tAgA(_, _, _, s), tAsA(_, _, _, s));
-            copy(tma_copy_B.with(mbar_b), tBgB(_, _, _, s), tBsB(_, _, _, s));
+            copy(tma_copy_A.with(mbar), tAgA(_, _, _, s), tAsA(_, _, _, s));
+            copy(tma_copy_B.with(mbar), tBgB(_, _, _, s), tBsB(_, _, _, s));
             // barriers Phase 0 -> Phase 1 when completed
         }
     }
@@ -174,8 +170,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     auto prefetch_register = [&](int stage, int fetch_k, bool wait) -> void {
         // wait for stage
         if (wait) { // implicit wait for tma
-            wait_barrier(smem.Atma_load_mbar[stage], phase_bit); // fliped phase bit will reset pending arrive, so barrier update in fetch stage branch does not need a syncthread
-            wait_barrier(smem.Btma_load_mbar[stage], phase_bit);
+            wait_barrier(smem.tma_load_mbar[stage], phase_bit); // fliped phase bit will reset pending arrive, so barrier update in fetch stage branch does not need a syncthread
         }
         copy(ldsm_copy_A_atom, tXsA(_, _, fetch_k, stage), tXrA(_, _, fetch_k));
         copy(ldsm_copy_B_atom, tXsB(_, _, fetch_k, stage), tXrB(_, _, fetch_k));
@@ -219,12 +214,10 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
         __syncthreads(); // wait for tensor to be consumed by gemm
         if (fetch_tile < K_TILE_MAX && is_warp_zero && elect_one_sync()) {
             int write_stage = fetch_tile % stages;
-            auto& mbar_a = smem.Atma_load_mbar[write_stage];
-            auto& mbar_b = smem.Btma_load_mbar[write_stage];
-            set_barrier_transaction_bytes(mbar_a, kTmaTransactionBytes_a);
-            set_barrier_transaction_bytes(mbar_b, kTmaTransactionBytes_b);
-            copy(tma_copy_A.with(mbar_a), tAgA(_, _, _, fetch_tile), tAsA(_, _, _, write_stage));
-            copy(tma_copy_B.with(mbar_b), tBgB(_, _, _, fetch_tile), tBsB(_, _, _, write_stage));
+            auto& mbar = smem.tma_load_mbar[write_stage];
+            set_barrier_transaction_bytes(mbar, kTmaTransactionBytes_a + kTmaTransactionBytes_b);
+            copy(tma_copy_A.with(mbar), tAgA(_, _, _, fetch_tile), tAsA(_, _, _, write_stage));
+            copy(tma_copy_B.with(mbar), tBgB(_, _, _, fetch_tile), tBsB(_, _, _, write_stage));
         }
     }
 
