@@ -1,7 +1,7 @@
 /*
 LDSM_LOAD from smem -> rmem, register pipeline was used
 */
-#define DEBUG 0
+#define DEBUG 1
 
 #include <utils.hpp>
 #include <cstdlib>
@@ -91,7 +91,16 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     Tensor tBsB = cta_tma_b.partition_D(sB); // (TMA, TMA_N, TMA_K, stages)
     Tensor tAgA = cta_tma_a.partition_S(gA); // (TMA, TMA_M, TMA_K, k)
     Tensor tBgB = cta_tma_b.partition_S(gB); // (TMA, TMA_N, TMA_K, k)
-
+    #if DEBUG
+        if (thread0()) {
+            print("tAgA:                    "); print(tAgA);            print("\n");
+            print("TMA Box size for sA:     "); print(shape<0>(tAgA));  print("\n");
+            print("TMA Box nums for sA:     "); print(size<1>(tAgA) * size<2>(tAgA)); print("\n");
+            print("tBgB:                    "); print(tBgB);            print("\n");
+            print("TMA Box size for sB:     "); print(shape<0>(tBgB));  print("\n");
+            print("TMA Box nums for sB:     "); print(size<1>(tBgB) * size<2>(tBgB)); print("\n");
+        }
+    #endif
     // prefill pipeline and init barriers
     constexpr size_t kTmaTransactionBytes_a = size(ASmemLayout{}(_, _, _0{})) * sizeof(TA);
     constexpr size_t kTmaTransactionBytes_b = size(BSmemLayout{}(_, _, _0{})) * sizeof(TB);

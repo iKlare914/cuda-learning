@@ -94,9 +94,14 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     Tensor tBgB = cta_tma_b.partition_S(gB); // (TMA, TMA_N, TMA_K, k)
 
     #if DEBUG
-    if (thread0()) {
-        print(tAgA);
-    }
+        if (thread0()) {
+            print("tAgA:                    "); print(tAgA);            print("\n");
+            print("TMA Box size for sA:     "); print(shape<0>(tAgA));  print("\n");
+            print("TMA Box nums for sA:     "); print(size<1>(tAgA) * size<2>(tAgA)); print("\n");
+            print("tBgB:                    "); print(tBgB);            print("\n");
+            print("TMA Box size for sB:     "); print(shape<0>(tBgB));  print("\n");
+            print("TMA Box nums for sB:     "); print(size<1>(tBgB) * size<2>(tBgB)); print("\n");
+        }
     #endif
     // prefill pipeline and init barriers
     constexpr size_t kTmaTransactionBytes_a = size(ASmemLayout{}(_, _, _0{})) * sizeof(TA);
@@ -125,7 +130,12 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     ThrMMA thr_mma = tile_mma_C.get_slice(threadIdx.x);
     Tensor tCgC = thr_mma.partition_C(gC); // (MMA, MMA_M, MMA_N)
     Tensor tCrC = thr_mma.make_fragment_C(tCgC); // (MMA, MMA_M, MMA_N) accumulator for tCgC
-
+    #if DEBUG
+        if (thread0()) {
+            print("tCgC:    "); print(tCgC); print("\n");
+            print("tCrC:    "); print(tCrC); print("\n");
+        }
+    #endif
     CUTE_STATIC_ASSERT_V(  shape(tCrC) ==   shape(tCgC));                // (MMA,MMA_M,MMA_N)
     // CUTE_STATIC_ASSERT_V(size<1>(tCgC) == size<1>(tCsA));                // MMA_M
     // CUTE_STATIC_ASSERT_V(size<2>(tCgC) == size<1>(tCsB));                // MMA_N
