@@ -19,7 +19,7 @@ void printDeviceProps(){
 
 std::tuple<float, float> kernelTimer(std::function<void()> kernel, int repeats, std::function<void()> init) {
     float gpu_ms = 0.0f;
-    const int warm_up = repeats == 1 ? 1 : 100;
+    const int warm_up = repeats == 1 ? 0 : 100;
     for (int i = 0; i < warm_up; ++i) {
         if (init) init();
         kernel();

@@ -1,5 +1,6 @@
 /*
 LDSM_LOAD from smem -> rmem, register pipeline was used
+BF16 Matmul + FP32 Accumulation
 */
 #define DEBUG 0
 
@@ -154,6 +155,17 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     Tensor tXrA = s2r_thr_copy_A.retile_D(tCrA); // (CPY, MMA_M, MMA_K)
     Tensor tXrB = s2r_thr_copy_B.retile_D(tCrB); // (CPY, MMA_N, MMA_K)
 
+    #if DEBUG
+        if (thread0()) {
+            print("tXsA:    "); print(tXsA); print("\n");
+            print("tXsB:    "); print(tXsB); print("\n");
+            print("tXrA:    "); print(tXrA); print("\n");
+            print("tXrB:    "); print(tXrB); print("\n");
+            print("tCrA:    "); print(tCrA); print("\n");
+            print("tCrB:    "); print(tCrB); print("\n");
+        }
+    #endif
+
     CUTE_STATIC_ASSERT_V(  shape(tCrC) ==   shape(tCgC));                // (MMA,MMA_M,MMA_N)
     // CUTE_STATIC_ASSERT_V(size<1>(tCgC) == size<1>(tCsA));                // MMA_M
     // CUTE_STATIC_ASSERT_V(size<2>(tCgC) == size<1>(tCsB));                // MMA_N
@@ -269,12 +281,15 @@ void gemm_nt(int m, int n, int k,
     // The innermost TMA box dimension must fit in the swizzle width.
     static_assert(bM{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
     static_assert(bN{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    // Smem address must be at least 128B aligned
     static_assert(ASmemAlignment % 128 == 0);
     static_assert(BSmemAlignment % 128 == 0);
+    // Each dimension must have at most 256 element
     static_assert(bM{} < 256 && bN{} < 256 && bK{} < 256);
     // Each stage must start at a 128-byte-aligned address.
     static_assert((bM{} * bK{} * sizeof(TA)) % 128 == 0);
     static_assert((bN{} * bK{} * sizeof(TB)) % 128 == 0);
+
 
     auto cta_tiler = make_tile(bM{}, bN{}, bK{});
 
@@ -298,6 +313,10 @@ void gemm_nt(int m, int n, int k,
                                                   Layout<Shape<MmaWarpsM, MmaWarpsN, _1>>{});
     auto ldsm_copy_A = make_ldsm_copy_atom<true, TA>(tile_mma_C.get_layoutA_TV());
     auto ldsm_copy_B = make_ldsm_copy_atom<true, TB>(tile_mma_C.get_layoutB_TV());
+
+    static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{});
+    static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{});
+    static_assert(bK{} % tile_size<2>(tile_mma_C) == _0{});
 
     dim3 gridDim(cdiv(m, bM{}), cdiv(n, bN{}));
     dim3 blockDim(size(tile_mma_C));
@@ -334,11 +353,11 @@ void gemm_tn(int m, int n, int k,
 
     auto dA = make_stride(K, _1{});
     auto dB = make_stride(K, _1{});
-    auto dC = make_stride(_1{}, M);
-
+    auto dC = make_stride(N, _1{});
     // The innermost TMA box dimension must fit in the swizzle width.
     static_assert(bK{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
     static_assert(bK{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    // Smem address must be at least 128B aligned
     static_assert(ASmemAlignment % 128 == 0);
     static_assert(BSmemAlignment % 128 == 0);
     // check for tma dim requirement (element num < 256 for all dims)
@@ -376,6 +395,11 @@ void gemm_tn(int m, int n, int k,
         print("LDSM bits A: %d\n", int(size<1>(tile_mma_C.get_layoutA_TV()) * sizeof_bits_v<TA>));
         print("LDSM bits B: %d\n", int(size<1>(tile_mma_C.get_layoutB_TV()) * sizeof_bits_v<TB>));
     #endif
+    
+    static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{});
+    static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{});
+    static_assert(bK{} % tile_size<2>(tile_mma_C) == _0{});
+
     auto ldsm_copy_A = make_ldsm_copy_atom<false, TA>(tile_mma_C.get_layoutA_TV());
     auto ldsm_copy_B = make_ldsm_copy_atom<false, TB>(tile_mma_C.get_layoutB_TV());
 
@@ -511,7 +535,7 @@ int main(int argc, char* argv[]) {
         const auto a_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
         // CuTe views B as (N, K). The CPU reference uses logical B(K, N).
         const auto b_layout = use_tn ? MatrixLayout::ColumnMajor : MatrixLayout::RowMajor;
-        constexpr auto c_layout = MatrixLayout::ColumnMajor;
+        const auto c_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
         const std::vector<float> a_cpu(h_A.begin(), h_A.end());
         const std::vector<float> b_cpu(h_B.begin(), h_B.end());
         const auto cpu_result = reference_matmul(a_cpu, b_cpu, m, n, k, gpu_avg_ms,

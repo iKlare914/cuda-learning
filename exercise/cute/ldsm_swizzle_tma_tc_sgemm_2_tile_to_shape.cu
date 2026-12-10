@@ -1,5 +1,6 @@
 /*
 LDSM GEMM with independently tiled TMA boxes
+BF16 Matmul + FP32 Accumulation
 */
 #define DEBUG 0
 
@@ -405,6 +406,9 @@ void gemm_host(int m, int n, int k,
     auto ldsm_copy_A = make_ldsm_copy_atom<!UseTN, TA>(tile_mma_C.get_layoutA_TV());
     auto ldsm_copy_B = make_ldsm_copy_atom<!UseTN, TB>(tile_mma_C.get_layoutB_TV());
 
+    static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{});
+    static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{});
+    static_assert(bK{} % tile_size<2>(tile_mma_C) == _0{});
     dim3 gridDim(cdiv(m, bM{}), cdiv(n, bN{}));
     dim3 blockDim(size(tile_mma_C));
     using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
@@ -520,7 +524,7 @@ int main(int argc, char* argv[]) {
         const auto a_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
         // CuTe views B as (N, K). The CPU reference uses logical B(K, N).
         const auto b_layout = use_tn ? MatrixLayout::ColumnMajor : MatrixLayout::RowMajor;
-        constexpr auto c_layout = MatrixLayout::ColumnMajor;
+        const auto c_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
         const std::vector<float> a_cpu(h_A.begin(), h_A.end());
         const std::vector<float> b_cpu(h_B.begin(), h_B.end());
         const auto cpu_result = reference_matmul(a_cpu, b_cpu, m, n, k, gpu_avg_ms,
