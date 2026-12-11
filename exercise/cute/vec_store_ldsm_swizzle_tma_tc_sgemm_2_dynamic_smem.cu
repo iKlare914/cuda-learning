@@ -1,6 +1,7 @@
 /*
 LDSM_LOAD from smem -> rmem, register pipeline was used, vec store was used
 BF16 Matmul + FP32 Accumulation
+!!! current setting will result in SW Power Cap and make SM clock decline !!! use 96x96x64, 2 stage, TN, s128B to avoid it 
 */
 #define DEBUG 0
 
@@ -265,6 +266,23 @@ constexpr auto make_ldsm_copy_atom(LayoutTV const&)
     return Copy_Atom<Ldsm, Element>{};
 }
 
+template <size_t SmemSize, class Kernel>
+static void configure_gemm_kernel(Kernel kernel, unsigned block_size)
+{
+    if constexpr (SmemSize > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SmemSize));
+    }
+#if DEBUG
+    int ctas_per_sm;
+    cudaFuncAttributes attrs{};
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, kernel, block_size, SmemSize));
+    CUDA_CHECK(cudaFuncGetAttributes(&attrs, kernel));
+    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d\n",
+                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm);
+#endif
+}
+
 template <int stages, int ASmemAlignment, int BSmemAlignment, bool use_prefetch, class ASwizzle, class BSwizzle,
           class bM, class bN, class bK,
           class TA, class TB, class TC, class Alpha, class Beta>
@@ -330,7 +348,14 @@ void gemm_nt(int m, int n, int k,
     using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
                                   stages, ASmemAlignment, BSmemAlignment>;
     constexpr size_t smem_size = sizeof(Storage);
-    gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch><<<gridDim, blockDim, smem_size, stream>>>(
+    auto kernel_fptr = &gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch,
+        decltype(problem_shape), decltype(cta_tiler),
+        TA, decltype(dA), decltype(sA_layout), decltype(tma_copy_A), decltype(ldsm_copy_A),
+        TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
+        TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
+
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
         tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,
@@ -413,7 +438,14 @@ void gemm_tn(int m, int n, int k,
     using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
                                   stages, ASmemAlignment, BSmemAlignment>;
     constexpr size_t smem_size = sizeof(Storage);
-    gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch><<<gridDim, blockDim, smem_size, stream>>>(
+    auto kernel_fptr = &gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch,
+        decltype(problem_shape), decltype(cta_tiler),
+        TA, decltype(dA), decltype(sA_layout), decltype(tma_copy_A), decltype(ldsm_copy_A),
+        TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
+        TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
+
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
         tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,
@@ -503,8 +535,13 @@ int main(int argc, char* argv[]) {
         using Swizzle64B  = cute::Swizzle<2, 4, 3>;
         using Swizzle32B  = cute::Swizzle<1, 4, 3>;
         if (swizzle_type == "s128B") {
-            using bM = cute::_64;
-            using bN = cute::_64;
+            // Slower, SW Power Cap
+            // using bM = cute::_64;
+            // using bN = cute::_64;
+            // using bK = cute::_64;
+            // Use the larger tile for TN. The NT TMA box holds at most 64 BF16 elements along M and N.
+            using bM = std::conditional_t<UseTN, cute::_96, cute::_64>;
+            using bN = bM;
             using bK = cute::_64;
             gemm_host<UseTN, UsePrefetch, Swizzle128B, Swizzle128B, bM, bN, bK>(
                 m, n, k, d_A.data().get(), d_B.data().get(), d_C.data().get(), alpha, beta);

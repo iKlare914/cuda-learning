@@ -26,6 +26,23 @@ struct SharedStorage {
     alignas(16) cute::uint64_t tma_load_mbar[stages];
 };
 
+template <size_t SmemSize, class Kernel>
+static void configure_gemm_kernel(Kernel kernel, unsigned block_size)
+{
+    if constexpr (SmemSize > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SmemSize));
+    }
+#if DEBUG
+    int ctas_per_sm;
+    cudaFuncAttributes attrs{};
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, kernel, block_size, SmemSize));
+    CUDA_CHECK(cudaFuncGetAttributes(&attrs, kernel));
+    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d\n",
+                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm);
+#endif
+}
+
 template <int stages, int A_alignment, int B_alignment, bool use_prefetch,
           class ProblemShape, class CtaTiler,
           class TA, class AStride, class ASmemLayout, class ATMACopy, class ASmemLDSMCopyAtom,
@@ -323,7 +340,15 @@ void gemm_nt(int m, int n, int k,
     using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
                                   stages, ASmemAlignment, BSmemAlignment>;
     constexpr size_t smem_size = sizeof(Storage);
-    gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch><<<gridDim, blockDim, smem_size, stream>>>(
+    
+    auto kernel_fptr = &gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch,
+        decltype(problem_shape), decltype(cta_tiler),
+        TA, decltype(dA), decltype(sA_layout), decltype(tma_copy_A), decltype(ldsm_copy_A),
+        TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
+        TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
+
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
         tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,
@@ -408,7 +433,14 @@ void gemm_tn(int m, int n, int k,
     using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
                                   stages, ASmemAlignment, BSmemAlignment>;
     constexpr size_t smem_size = sizeof(Storage);
-    gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch><<<gridDim, blockDim, smem_size, stream>>>(
+    auto kernel_fptr = &gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch,
+        decltype(problem_shape), decltype(cta_tiler),
+        TA, decltype(dA), decltype(sA_layout), decltype(tma_copy_A), decltype(ldsm_copy_A),
+        TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
+        TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
+
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
         tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,

@@ -10,6 +10,7 @@ void printDeviceProps(){
     std::printf("device max thread per block: %d\n", deviceProp.maxThreadsPerBlock);
     std::printf("device max thread per SM: %d\n", deviceProp.maxThreadsPerMultiProcessor);
     std::printf("device SM shared memory per block (Bytes): %zu\n", deviceProp.sharedMemPerBlock);
+    std::printf("device SM shared memory per block opt-in (Bytes): %zu\n", deviceProp.sharedMemPerBlockOptin);
     std::printf("device SM count: %d\n", deviceProp.multiProcessorCount);
     std::printf("Registers per SM: %d\n", deviceProp.regsPerMultiprocessor);
     std::printf("Registers per block limit: %d\n", deviceProp.regsPerBlock);
@@ -19,7 +20,7 @@ void printDeviceProps(){
 
 std::tuple<float, float> kernelTimer(std::function<void()> kernel, int repeats, std::function<void()> init) {
     float gpu_ms = 0.0f;
-    const int warm_up = repeats == 1 ? 0 : 100;
+    const int warm_up = repeats == 1 ? 0 : 2;
     for (int i = 0; i < warm_up; ++i) {
         if (init) init();
         kernel();
