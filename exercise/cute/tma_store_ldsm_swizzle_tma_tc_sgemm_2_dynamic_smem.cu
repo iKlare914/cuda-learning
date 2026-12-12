@@ -1,16 +1,15 @@
 /*
-LDSM register pipeline with a TMA epilogue that reuses mainloop shared memory
+LDSM_LOAD from smem -> rmem, register pipeline was used, tma store was used
 BF16 Matmul + FP32 Accumulation
 */
+#ifndef DEBUG
 #define DEBUG 0
+#endif
 
 #include <argparser.hpp>
 #include <utils.hpp>
 #include <cstdlib>
 #include <cstdio>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
 #include <iostream>
 #include <cassert>
 #include <type_traits>
@@ -22,209 +21,73 @@ BF16 Matmul + FP32 Accumulation
 #include <cute/arch/mma_sm80.hpp>
 #include <cute/pointer_flagged.hpp>
 
-constexpr int epilogue_buffer_count = 2;
-
-template<typename AElementType, typename BElementType, typename ASmemLayout, typename BSmemLayout, int stages, int alignment_A = 128, int alignment_B = 128>
-struct SharedStorage {
+template<typename AElementType, typename BElementType,
+         typename ASmemLayout, typename BSmemLayout,
+         int stages,
+         int alignment_A = 128, int alignment_B = 128>
+struct MainloopStorage {
     alignas(alignment_A) cute::ArrayEngine<AElementType, cute::cosize_v<ASmemLayout>> Asmem;
     alignas(alignment_B) cute::ArrayEngine<BElementType, cute::cosize_v<BSmemLayout>> Bsmem;
     alignas(16) cute::uint64_t tma_load_mbar[stages];
-    cute::uint64_t epilogue_load_mbar[epilogue_buffer_count];
 };
 
-// A positive EpilogueStages requests an exact chunk count. Zero selects the largest valid chunk.
-template <class Storage, int EpilogueStages = 0, class GmemTensor, class CtaTiler, class TiledMma, class Beta>
-auto make_epilogue_params(GmemTensor const& mC, CtaTiler const&, TiledMma const&, Beta beta)
-{
-    using namespace cute;
-    using Element = typename GmemTensor::value_type;
-    constexpr int cta_m = size<0>(CtaTiler{});
-    constexpr int cta_n = size<1>(CtaTiler{});
-    constexpr int mma_m = tile_size<0>(TiledMma{});
-    constexpr int mma_n = tile_size<1>(TiledMma{});
-    constexpr size_t scratch_bytes = offsetof(Storage, tma_load_mbar);
-    constexpr size_t mainloop_end = scratch_bytes + sizeof(Storage::tma_load_mbar);
-    constexpr size_t mainloop_bytes = (mainloop_end + alignof(Storage) - 1) / alignof(Storage) * alignof(Storage);
-    static_assert(sizeof(Storage) == mainloop_bytes, "Epilogue barriers must fit in the mainloop allocation");
+template<typename CElementType, typename CSmemLayout,
+         int stages, int alignment_C = 128>
+struct EpilougeStorage {
+    alignas(alignment_C) cute::ArrayEngine<CElementType, cute::cosize_v<CSmemLayout>> Csmem;
+    alignas(16) cute::uint64_t tma_load_mbar[stages];
+};
 
-    // TMA's innermost box dimension can use at most one 128-byte swizzle span.
-    static_assert(EpilogueStages >= 0);
-    constexpr auto chunk = [] {
-        for (int columns = 128 / sizeof(Element); columns >= 32 / sizeof(Element); columns /= 2) {
-            if (cta_n % columns != 0 || columns % mma_n != 0) {
-                continue;
-            }
-            for (int rows = cta_m; rows >= mma_m; rows -= mma_m) {
-                if (cta_m % rows != 0) {
-                    continue;
-                }
-                int chunks = (cta_m / rows) * (cta_n / columns);
-                int buffers = chunks > 1 ? epilogue_buffer_count : 1;
-                if ((EpilogueStages == 0 || EpilogueStages == chunks)
-                    && rows * columns * sizeof(Element) * buffers <= scratch_bytes) {
-                    return cute::make_tuple(rows, columns);
-                }
-            }
-        }
-        return cute::make_tuple(0, 0);
-    }();
-    constexpr int rows = get<0>(chunk);
-    constexpr int columns = get<1>(chunk);
-    constexpr int row_bytes = columns * sizeof(Element);
-    static_assert(rows > 0, "No MMA-aligned TMA chunk count fits the mainloop shared-memory allocation");
-
-    using SwizzleD = Swizzle<row_bytes == 128 ? 3 : row_bytes == 64 ? 2 : 1, 4, 3>;
-    auto sD_layout = composition(SwizzleD{}, smem_ptr_flag_bits<sizeof_bits_v<Element>>{},
-                                make_layout(make_shape(Int<rows>{}, Int<columns>{}),
-                                            make_stride(Int<columns>{}, _1{})));
-
-    // An unsupported output pitch still works through the original scalar epilogue.
-    bool enabled = size<0>(mC) >= cta_m && size<1>(mC) >= cta_n
-                && (stride<0>(mC) * sizeof(Element)) % 16 == 0
-                && reinterpret_cast<std::uintptr_t>(raw_pointer_cast(mC.data())) % 16 == 0;
-    decltype(make_tma_copy(SM90_TMA_LOAD{}, mC, sD_layout)) load{};
-    decltype(make_tma_copy(SM90_TMA_STORE{}, mC, sD_layout)) store{};
-    if (enabled) {
-        store = make_tma_copy(SM90_TMA_STORE{}, mC, sD_layout);
-        if (beta != 0.0f) {
-            load = make_tma_copy(SM90_TMA_LOAD{}, mC, sD_layout);
-        }
-    }
-    return make_tuple(sD_layout, load, store, enabled);
-}
-
-template <class TC, class Storage, class DSmemLayout, class CLoadTma, class CStoreTma,
-          class CtaShape, class ProblemShape, class ThrMma, class Accumulator, class Alpha, class Beta>
-__device__ __forceinline__ void tma_epilogue(char* shared_memory, Storage& smem, DSmemLayout sD_layout,
-                                            CLoadTma const& tma_load, CStoreTma const& tma_store,
-                                            CtaShape cta_shape, ProblemShape problem_shape, ThrMma const& thr_mma,
-                                            Accumulator const& tCrC, Alpha alpha, Beta beta)
-{
-    using namespace cute;
-    constexpr int chunks_m = size<0>(CtaShape{}) / size<0>(DSmemLayout{});
-    constexpr int chunks_n = size<1>(CtaShape{}) / size<1>(DSmemLayout{});
-    constexpr int epilogue_stages = chunks_m * chunks_n;
-    constexpr int buffers = epilogue_stages > 1 ? epilogue_buffer_count : 1;
-    constexpr size_t buffer_elements = cosize_v<DSmemLayout>;
-    constexpr size_t transaction_bytes = size(DSmemLayout{}) * sizeof(TC);
-    static_assert(buffers * buffer_elements * sizeof(TC) <= offsetof(Storage, tma_load_mbar));
-    static_assert(buffer_elements * sizeof(TC) % 128 == 0);
-
-    auto epi_shape = shape(sD_layout);
-    auto cta_coord = make_coord(blockIdx.x, blockIdx.y);
-    auto store_tile = local_tile(tma_store.get_tma_tensor(problem_shape), cta_shape, cta_coord);
-    auto store_slice = tma_store.get_slice(_0{});
-    auto chunk_coord = [](auto stage) {
-        constexpr int index = decltype(stage)::value;
-        return make_coord(Int<index / chunks_n>{}, Int<index % chunks_n>{});
+template<typename AElementType, typename BElementType, typename CElementType,
+         typename ASmemLayout, typename BSmemLayout, typename CSmemLayout, 
+         int mainloop_stages, int epilouge_stages, 
+         int alignment_A = 128, int alignment_B = 128, int alignment_C = 128>
+struct SharedStorage {
+    union {
+        MainloopStorage<AElementType, BElementType, ASmemLayout, BSmemLayout, mainloop_stages, alignment_A, alignment_B> mainloop;
+        EpilougeStorage<CElementType, CSmemLayout, epilouge_stages, alignment_C> epilouge;
     };
-    auto scratch = [&](auto stage) {
-        constexpr int buffer = decltype(stage)::value % buffers;
-        return make_tensor(make_smem_ptr(reinterpret_cast<TC*>(shared_memory) + buffer * buffer_elements),
-                           sD_layout);
-    };
-    auto issue_load = [&](auto stage) {
-        constexpr int buffer = decltype(stage)::value % buffers;
-        auto& barrier = smem.epilogue_load_mbar[buffer];
-        auto load_tile = local_tile(tma_load.get_tma_tensor(problem_shape), cta_shape, cta_coord);
-        auto src = local_tile(load_tile, epi_shape, chunk_coord(stage));
-        auto load_slice = tma_load.get_slice(_0{});
-        set_barrier_transaction_bytes(barrier, transaction_bytes);
-        copy(tma_load.with(barrier), load_slice.partition_S(src), load_slice.partition_D(scratch(stage)));
-    };
-
-    bool leader = threadIdx.x / 32 == 0 && elect_one_sync();
-    bool load_c = beta != 0.0f;
-    if (load_c) {
-        if (leader) {
-            for (int buffer = 0; buffer < buffers; ++buffer) {
-                initialize_barrier(smem.epilogue_load_mbar[buffer], 1);
-            }
-            tma_store_fence();
-            issue_load(_0{});
-        }
-        __syncthreads();
-    }
-
-    // Keep the accumulator slices statically indexed so they can stay in registers.
-    for_each(make_seq<epilogue_stages>{}, [&](auto stage) {
-        constexpr int index = decltype(stage)::value;
-        constexpr int buffer = index % buffers;
-        if (load_c) {
-            if constexpr (index + 1 < epilogue_stages) {
-                if (leader) {
-                    if constexpr (index > 0) {
-                        // The next load reuses the buffer of the latest committed store.
-                        tma_store_wait<0>();
-                    }
-                    issue_load(Int<index + 1>{});
-                }
-            }
-            wait_barrier(smem.epilogue_load_mbar[buffer], (index / buffers) % 2);
-        } else if constexpr (index >= buffers) {
-            // Leave the latest store in flight while recycling the older buffer.
-            if (leader) {
-                tma_store_wait<buffers - 1>();
-            }
-            __syncthreads();
-        }
-
-        auto sD = scratch(stage);
-        auto tCsD = thr_mma.partition_C(sD);
-        auto accum = local_tile(tCrC, make_tile(size<0>(tCsD), size<1>(tCsD), size<2>(tCsD)),
-                                prepend(chunk_coord(stage), _0{}));
-        CUTE_STATIC_ASSERT_V(size<0>(accum) == size<0>(tCsD));
-        CUTE_STATIC_ASSERT_V(size<1>(accum) == size<1>(tCsD));
-        CUTE_STATIC_ASSERT_V(size<2>(accum) == size<2>(tCsD));
-        axpby(alpha, accum, beta, tCsD);
-
-        // Every writer publishes its own shared-memory writes before the leader issues TMA.
-        tma_store_fence();
-        __syncthreads();
-        if (leader) {
-            auto dst = local_tile(store_tile, epi_shape, chunk_coord(stage));
-            copy(tma_store, store_slice.partition_S(sD), store_slice.partition_D(dst));
-            tma_store_arrive();
-        }
-    });
-    if (leader) {
-        tma_store_wait<0>();
-    }
-}
+};
 
 // Designed for BF16 matmul and FP32 accumulate
-template <int stages, int A_alignment, int B_alignment, bool use_prefetch,
+template <int mainloop_stages, int epilouge_stages, bool delay_refill,
+          int A_alignment, int B_alignment, int C_alignment, bool use_prefetch,
           class ProblemShape, class CtaTiler,
           class TA, class AStride, class ASmemLayout, class ATMACopy, class ASmemLDSMCopyAtom,
           class TB, class BStride, class BSmemLayout, class BTMACopy, class BSmemLDSMCopyAtom,
-          class TC, class CStride, class DSmemLayout, class CLoadTma, class CStoreTma, class CTileMMA,
+          class TC, class CStride, class CSmemLayout, class CTileMMA,
+          class Epi_bM, class Epi_bN,
+          class Epi_LoadCSmemLayout, class Epi_StoreCSmemLayout, class Epi_TMACopy, class Epi_TMAStore, 
           class Alpha, class Beta>
 __global__ __launch_bounds__(decltype(size(CTileMMA{}))::value)
 void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
                  const TA* tA, AStride dA, ASmemLayout sA_layout, CUTE_GRID_CONSTANT ATMACopy const tma_copy_A, ASmemLDSMCopyAtom const ldsm_copy_A_atom,
                  const TB* tB, BStride dB, BSmemLayout sB_layout, CUTE_GRID_CONSTANT BTMACopy const tma_copy_B, BSmemLDSMCopyAtom const ldsm_copy_B_atom,
-                 TC* tC, CStride dC, DSmemLayout sD_layout,
-                 CUTE_GRID_CONSTANT CLoadTma const tma_load_C, CUTE_GRID_CONSTANT CStoreTma const tma_store_C,
-                 bool use_tma_epilogue, CTileMMA tile_mma_C,
+                 TC* tC, CStride dC, CSmemLayout sC_layout, CTileMMA tile_mma_C,
+                 Epi_bM epi_bM, Epi_bN epi_bN,
+                 Epi_LoadCSmemLayout epi_sC_layout_load, Epi_StoreCSmemLayout epi_sC_layout_store, CUTE_GRID_CONSTANT Epi_TMACopy const epi_tma_copy_C, CUTE_GRID_CONSTANT Epi_TMAStore const epi_tma_store_C, 
                  Alpha alpha, Beta beta)
 {
     using namespace cute;
-    static_assert(stages > 0);
+    static_assert(mainloop_stages > 0);
+    static_assert(epilouge_stages > 0);
     CUTE_STATIC_ASSERT_V(rank(shape_MNK) == _3{}); // (M, N, K)
     CUTE_STATIC_ASSERT_V(rank(cta_tiler) == _3{}); // (BLK_M, BLK_N, BLK_K)
 
     static_assert(is_static<ASmemLayout>::value);
     static_assert(is_static<BSmemLayout>::value);
-    static_assert(is_static<DSmemLayout>::value);
+    static_assert(is_static<CSmemLayout>::value);
 
     CUTE_STATIC_ASSERT_V(rank(ASmemLayout{}) == _3{});
     CUTE_STATIC_ASSERT_V(rank(BSmemLayout{}) == _3{});
     CUTE_STATIC_ASSERT_V(size<0>(ASmemLayout{}) == size<0>(cta_tiler));
     CUTE_STATIC_ASSERT_V(size<1>(ASmemLayout{}) == size<2>(cta_tiler));
-    CUTE_STATIC_ASSERT_V(size<2>(ASmemLayout{}) == Int<stages>{});
+    CUTE_STATIC_ASSERT_V(size<2>(ASmemLayout{}) == Int<mainloop_stages>{});
     CUTE_STATIC_ASSERT_V(size<0>(BSmemLayout{}) == size<1>(cta_tiler));
     CUTE_STATIC_ASSERT_V(size<1>(BSmemLayout{}) == size<2>(cta_tiler));
-    CUTE_STATIC_ASSERT_V(size<2>(BSmemLayout{}) == Int<stages>{});
+    CUTE_STATIC_ASSERT_V(size<2>(BSmemLayout{}) == Int<mainloop_stages>{});
+    CUTE_STATIC_ASSERT_V(size<0>(CSmemLayout{}) == size<0>(cta_tiler));
+    CUTE_STATIC_ASSERT_V(size<1>(CSmemLayout{}) == size<1>(cta_tiler));
 
     // make sure stride is compatible to shape of matrices
     CUTE_STATIC_ASSERT_V(congruent(select<0, 2>(shape_MNK), dA));
@@ -239,7 +102,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     Tensor mC = make_tensor(make_gmem_ptr(tC), select<0, 1>(shape_MNK), dC); // (M, N)
 
     // get tile for each block
-    auto coord = make_coord(blockIdx.x, blockIdx.y, _); // (blockIdx.x, blockIdx.y) -> (m, n)
+    auto coord = make_coord(blockIdx.x, blockIdx.y, _); // (blockIdx.x, blockIdx.y) -> (m, n) 
     Tensor gA = local_tile(mA, cta_tiler, coord, Step<_1, X, _1>{}); // (BLK_M, BLK_K, k) , k = K / BLK_K
     Tensor gB = local_tile(mB, cta_tiler, coord, Step< X, _1, _1>{}); // (BLK_N, BLK_K, k)
     Tensor gC = local_tile(mC, cta_tiler, coord, Step<_1, _1, X>{}); // (BLK_M, BLK_N)
@@ -249,13 +112,14 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     auto cta_tma_b = tma_copy_B.get_slice(_0{}); // only one thread need tma slice
 
     // Dynamic shared memory buffer
-    using SharedStorage = SharedStorage<TA, TB, ASmemLayout, BSmemLayout, stages, A_alignment, B_alignment>;
+    using SharedStorage = ::SharedStorage<TA, TB, TC, ASmemLayout, BSmemLayout, Epi_LoadCSmemLayout,
+                                          mainloop_stages, epilouge_stages, A_alignment, B_alignment, C_alignment>;
     extern __shared__ __align__(alignof(SharedStorage)) char shared_memory[];
     SharedStorage& smem = *reinterpret_cast<SharedStorage*>(shared_memory);
-    Tensor sA = make_tensor(make_smem_ptr(smem.Asmem.begin()), sA_layout); // (BLK_M, BLK_K, stages)
-    Tensor sB = make_tensor(make_smem_ptr(smem.Bsmem.begin()), sB_layout); // (BLK_N, BLK_K, stages)
-    Tensor tAsA = cta_tma_a.partition_D(sA); // (TMA, TMA_M, TMA_K, stages)
-    Tensor tBsB = cta_tma_b.partition_D(sB); // (TMA, TMA_N, TMA_K, stages)
+    Tensor sA = make_tensor(make_smem_ptr(smem.mainloop.Asmem.begin()), sA_layout); // (BLK_M, BLK_K, mainloop_stages)
+    Tensor sB = make_tensor(make_smem_ptr(smem.mainloop.Bsmem.begin()), sB_layout); // (BLK_N, BLK_K, mainloop_stages)
+    Tensor tAsA = cta_tma_a.partition_D(sA); // (TMA, TMA_M, TMA_K, mainloop_stages)
+    Tensor tBsB = cta_tma_b.partition_D(sB); // (TMA, TMA_N, TMA_K, mainloop_stages)
     Tensor tAgA = cta_tma_a.partition_S(gA); // (TMA, TMA_M, TMA_K, k)
     Tensor tBgB = cta_tma_b.partition_S(gB); // (TMA, TMA_N, TMA_K, k)
     #if DEBUG
@@ -271,12 +135,12 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     // prefill pipeline and init barriers
     constexpr size_t kTmaTransactionBytes_a = size(ASmemLayout{}(_, _, _0{})) * sizeof(TA);
     constexpr size_t kTmaTransactionBytes_b = size(BSmemLayout{}(_, _, _0{})) * sizeof(TB);
-    bool is_warp_zero = threadIdx.x / 32 == 0;
-    #pragma unroll stages
-    for (int s = 0; s < stages; ++s) {
+    const bool is_tma_issuer = threadIdx.x / 32 == 0 && elect_one_sync();
+    #pragma unroll mainloop_stages
+    for (int s = 0; s < mainloop_stages; ++s) {
         // elect one thread in a block
-        if (s < K_TILE_MAX && is_warp_zero && elect_one_sync()) {
-            cute::uint64_t& mbar = smem.tma_load_mbar[s];
+        if (s < K_TILE_MAX && is_tma_issuer) {
+            cute::uint64_t& mbar = smem.mainloop.tma_load_mbar[s];
             mbar = 0;
 
             initialize_barrier(mbar, 1);
@@ -316,8 +180,8 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     TiledCopy ldsm_copy_B = make_tiled_copy_B(ldsm_copy_B_atom, tile_mma_C);
     ThrCopy s2r_thr_copy_A = ldsm_copy_A.get_slice(threadIdx.x);
     ThrCopy s2r_thr_copy_B = ldsm_copy_B.get_slice(threadIdx.x);
-    Tensor tXsA = s2r_thr_copy_A.partition_S(sA); // (CPY, MMA_M, MMA_K, stages)
-    Tensor tXsB = s2r_thr_copy_B.partition_S(sB); // (CPY, MMA_N, MMA_K, stages)
+    Tensor tXsA = s2r_thr_copy_A.partition_S(sA); // (CPY, MMA_M, MMA_K, mainloop_stages)
+    Tensor tXsB = s2r_thr_copy_B.partition_S(sB); // (CPY, MMA_N, MMA_K, mainloop_stages)
     // retile changes view rather than data
     Tensor tXrA = s2r_thr_copy_A.retile_D(tCrA); // (CPY, MMA_M, MMA_K)
     Tensor tXrB = s2r_thr_copy_B.retile_D(tCrB); // (CPY, MMA_N, MMA_K)
@@ -344,7 +208,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     auto prefetch_register = [&](int stage, int fetch_k, bool wait) -> void {
         // wait for stage
         if (wait) { // implicit wait for tma
-            wait_barrier(smem.tma_load_mbar[stage], phase_bit); // fliped phase bit will reset pending arrive, so barrier update in fetch stage branch does not need a syncthread
+            wait_barrier(smem.mainloop.tma_load_mbar[stage], phase_bit); // fliped phase bit will reset pending arrive, so barrier update in fetch stage branch does not need a syncthread
         }
         copy(ldsm_copy_A_atom, tXsA(_, _, fetch_k, stage), tXrA(_, _, fetch_k));
         copy(ldsm_copy_B_atom, tXsB(_, _, fetch_k, stage), tXrB(_, _, fetch_k));
@@ -355,7 +219,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     // wait for first stage
     bool enable_wait = true;
     if constexpr (enable_prefetch) prefetch_register(_0{}, _0{}, enable_wait);
-    for (int k = 0, stage = 0, fetch_tile = stages; k < K_TILE_MAX; ++k, ++fetch_tile) {
+    for (int k = 0, stage = 0, fetch_tile = mainloop_stages; k < K_TILE_MAX; ++k, ++fetch_tile) {
         #pragma unroll K_BLOCK_MAX
         for (int inner_k_loop = 0, fetch_register_k = int(enable_prefetch); inner_k_loop < K_BLOCK_MAX; ++inner_k_loop, ++fetch_register_k) {
             bool is_final_k = false;
@@ -364,7 +228,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
                     enable_wait = true;
                     fetch_register_k = 0;
                     ++stage;
-                    if (stage == stages) {
+                    if (stage == mainloop_stages) {
                         stage = 0;
                         phase_bit ^= 1;
                     }
@@ -376,7 +240,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
                 prefetch_register(stage, fetch_register_k, true);
                 if (fetch_register_k == K_BLOCK_MAX - 1) {
                     ++stage;
-                    if (stage == stages) {
+                    if (stage == mainloop_stages) {
                         stage = 0;
                         phase_bit ^= 1;
                     }
@@ -386,25 +250,133 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
             gemm(tile_mma_C, tCrA(_, _, inner_k_loop), tCrB(_, _, inner_k_loop), tCrC);
         }
         __syncthreads(); // wait for tensor to be consumed by gemm
-        if (fetch_tile < K_TILE_MAX && is_warp_zero && elect_one_sync()) {
-            int write_stage = fetch_tile % stages;
-            auto& mbar = smem.tma_load_mbar[write_stage];
+        if (fetch_tile < K_TILE_MAX && is_tma_issuer) {
+            int write_stage = fetch_tile % mainloop_stages;
+            auto& mbar = smem.mainloop.tma_load_mbar[write_stage];
             set_barrier_transaction_bytes(mbar, kTmaTransactionBytes_a + kTmaTransactionBytes_b);
             copy(tma_copy_A.with(mbar), tAgA(_, _, _, fetch_tile), tAsA(_, _, _, write_stage));
             copy(tma_copy_B.with(mbar), tBgB(_, _, _, fetch_tile), tBsB(_, _, _, write_stage));
         }
     }
 
-    // Mask output stores for partial M/N tiles. TMA zero-fills out-of-bounds inputs.
-    const int remaining_m = size<0>(shape_MNK) - int(blockIdx.x) * size<0>(cta_tiler);
-    const int remaining_n = size<1>(shape_MNK) - int(blockIdx.y) * size<1>(cta_tiler);
-    if (use_tma_epilogue && remaining_m >= size<0>(cta_tiler) && remaining_n >= size<1>(cta_tiler)) {
-        tma_epilogue<TC>(shared_memory, smem, sD_layout, tma_load_C, tma_store_C,
-                         select<0, 1>(cta_tiler), select<0, 1>(shape_MNK), thr_mma, tCrC, alpha, beta);
-    } else {
-        Tensor tCcC = thr_mma.partition_C(make_identity_tensor(shape(gC)));
-        auto valid_shape = make_shape(remaining_m, remaining_n);
-        axpby(alpha, tCrC, beta, tCgC, [&](int i) { return elem_less(tCcC(i), valid_shape); });
+    // Epilouge
+    auto epi_tiler = make_tile(epi_bM, epi_bN);
+    auto epi_coord = make_coord(blockIdx.x, blockIdx.y);
+    Tensor e_mC = epi_tma_copy_C.get_tma_tensor(select<0, 1>(shape_MNK)); // (M, N)
+    Tensor e_gC = local_tile(e_mC, select<0, 1>(cta_tiler), epi_coord); // (BLK_M, BLK_N)
+    Tensor e_gC_epi = flat_divide(e_gC, epi_tiler); // (EPI_M, EPI_N, NUM_EM, NUM_EN) NUM_X = BLK_X / EPI_X
+    Tensor e_gC_pipe = group_modes<2, 4>(e_gC_epi); // (EPI_M, EPI_N, (NUM_EM, NUM_EN)) == (..., EPI)
+    Tensor e_sC_load = make_tensor(make_smem_ptr(smem.epilouge.Csmem.begin()), epi_sC_layout_load); // (EPI_M, EPI_N, epilouge_stages)
+
+    // TMA LOAD PARTITION
+    auto epi_tma_copy = epi_tma_copy_C.get_slice(_0{});
+    Tensor e_tLCgC = epi_tma_copy.partition_S(e_gC_pipe); // (TMA, TMA_M, TMA_N, EPI)
+    Tensor e_tLCsC = epi_tma_copy.partition_D(e_sC_load); // (TMA, TMA_M, TMA_N, epilouge_stages)
+
+    #if DEBUG
+        if (thread0()) {
+            print("e_tLCgC:                         "); print(e_tLCgC);            print("\n");
+            print("e_tLCsC:                         "); print(e_tLCgC);            print("\n");
+            print("TMA Box size for e_sC_load:      "); print(shape<0>(e_tLCsC));  print("\n");
+            print("TMA Box nums for e_sC_load:      "); print(size<1>(e_tLCgC) * size<2>(e_tLCgC)); print("\n");
+        }
+    #endif
+
+    constexpr int EPI_NUM = size<3>(e_tLCgC);
+    constexpr size_t kTmaTransactionBytes_c = sizeof(TC) * size(epi_tiler);
+    static_assert(EPI_NUM >= size<3>(e_tLCsC)); // EPI >= epi_stages
+    static_assert(size<1>(e_tLCgC) == size<1>(e_tLCsC));
+    static_assert(size<0>(e_tLCgC) == size<0>(e_tLCsC));
+    
+    // TMA STORE PARTITION, same gmem
+    auto epi_tma_store = epi_tma_store_C.get_slice(_0{});
+    Tensor e_sC_store = make_tensor(make_smem_ptr(smem.epilouge.Csmem.begin()), epi_sC_layout_store);
+    Tensor e_tSCgC = epi_tma_store.partition_D(e_gC_pipe); // (TMA, TMA_M, TMA_N, EPI)
+    Tensor e_tSCsC = epi_tma_store.partition_S(e_sC_store); // (TMA, TMA_M, TMA_N, epilouge_stages)
+    static_assert(EPI_NUM >= size<3>(e_tSCsC)); // EPI >= epi_stages
+    static_assert(size<3>(e_tSCsC) == size<3>(e_tLCsC)); // same epi stages
+    static_assert(size<1>(e_tSCgC) == size<1>(e_tSCsC));
+    static_assert(size<0>(e_tSCgC) == size<0>(e_tSCsC));
+
+    // Leave one stage free for refill while the newest store is still reading SMEM.
+    constexpr int pending_stores = (delay_refill && epilouge_stages > 1) ? 1 : 0;
+    constexpr int prefill_tiles = epilouge_stages - pending_stores;
+    const bool load_c = beta != Beta{0};
+    #pragma unroll epilouge_stages
+    for (int s = 0; s < epilouge_stages; ++s) {
+        if (load_c && is_tma_issuer) {
+            cute::uint64_t& mbar = smem.epilouge.tma_load_mbar[s];
+            mbar = 0;
+
+            // The initially empty stage also needs a barrier for its first refill.
+            initialize_barrier(mbar, 1);
+            if (s < prefill_tiles) {
+                set_barrier_transaction_bytes(mbar, kTmaTransactionBytes_c);
+                copy(epi_tma_copy_C.with(mbar), e_tLCgC(_, _, _, s), e_tLCsC(_, _, _, s));
+            }
+        }
+    }
+
+    // Derive per-thread repeats from one epilogue tile, including repeats within a TiledMMA.
+    Tensor tCsC_load = thr_mma.partition_C(e_sC_load); // (MMA, M_REP, N_REP, epilouge_stage)
+    Tensor tCsC_store = thr_mma.partition_C(e_sC_store); // (MMA, M_REP, N_REP, epilouge_stages) same shape as tCsC_load, but stride may be different
+
+    #if DEBUG
+        if (thread0()) {
+            print("tCsC_load:   "); print(tCsC_load); print("\n");
+            print("tCsC_store:   "); print(tCsC_store); print("\n");
+        }
+    #endif
+    auto acc_tiler = make_tile(size<0>(tCrC), size<1>(tCsC_load), size<2>(tCsC_load));
+    Tensor tCrC_epi = flat_divide(tCrC, acc_tiler); // (MMA, M_REP, N_REP, 1, NUM_EM, NUM_EN)
+    static_assert(size<4>(tCrC_epi) == size<2>(e_gC_epi));
+    static_assert(size<5>(tCrC_epi) == size<3>(e_gC_epi));
+    Tensor tCrC_pipe = group_modes<3, 6>(tCrC_epi); // (MMA, M_REP, N_REP, (1, NUM_EM, NUM_EN)) Same linear tile index as e_gC_pipe
+    Tensor e_tCrD = make_fragment_like(tCsC_store(_, _, _, _0{}));
+
+    if (load_c) {
+        __syncthreads(); // Wait for the C load barriers to be initialized.
+    }
+
+    int epi_phase_bit = 0;
+    for (int s = 0, stage = 0, fetch_tile = prefill_tiles; s < EPI_NUM; ++s, ++fetch_tile) {
+        Tensor acc = tCrC_pipe(_, _, _, s);
+        if (load_c) {
+            wait_barrier(smem.epilouge.tma_load_mbar[stage], epi_phase_bit);
+            copy(AutoVectorizingCopy{}, tCsC_load(_, _, _, stage), e_tCrD);
+        }
+        // axpby writes alpha * acc without reading e_tCrD when beta is zero.
+        axpby(alpha, acc, beta, e_tCrD);
+        // Finish reading C or wait for the issuer to release a reused store stage.
+        if (load_c || s >= epilouge_stages) {
+            __syncthreads();
+        }
+        copy(AutoVectorizingCopy{}, e_tCrD, tCsC_store(_, _, _, stage));
+
+        tma_store_fence(); // Generic Proxy -> Async Proxy
+        __syncthreads(); // make sure smem was updated
+
+        if (is_tma_issuer) {
+            copy(epi_tma_store_C, e_tSCsC(_, _, _, stage), e_tSCgC(_, _, _, s));
+            tma_store_arrive();
+            tma_store_wait<pending_stores>();
+
+            if (load_c && fetch_tile < EPI_NUM) {
+                const int write_stage = fetch_tile % epilouge_stages;
+                auto& mbar = smem.epilouge.tma_load_mbar[write_stage];
+                set_barrier_transaction_bytes(mbar, kTmaTransactionBytes_c);
+                copy(epi_tma_copy_C.with(mbar), e_tLCgC(_, _, _, fetch_tile), e_tLCsC(_, _, _, write_stage));
+            }
+        }
+
+        ++stage;
+        if (stage == epilouge_stages) {
+            stage = 0;
+            epi_phase_bit ^= 1;
+        }
+    }
+    if constexpr (pending_stores > 0) {
+        if (is_tma_issuer) tma_store_wait<0>();
     }
 }
 
@@ -425,6 +397,31 @@ constexpr auto make_ldsm_copy_atom(LayoutTV const&)
     return Copy_Atom<Ldsm, Element>{};
 }
 
+template <size_t SmemSize, class Kernel>
+static void configure_gemm_kernel(Kernel kernel, unsigned block_size, [[maybe_unused]] dim3 grid_dim)
+{
+    if constexpr (SmemSize > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SmemSize));
+    }
+#if DEBUG
+    int ctas_per_sm;
+    int device;
+    int sm_count;
+    cudaFuncAttributes attrs{};
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, kernel, block_size, SmemSize));
+    CUDA_CHECK(cudaFuncGetAttributes(&attrs, kernel));
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    const size_t grid_ctas = static_cast<size_t>(grid_dim.x) * grid_dim.y * grid_dim.z;
+    const double waves = static_cast<double>(grid_ctas) / (sm_count * ctas_per_sm);
+    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d "
+                "sm_count=%d grid_ctas=%zu waves=%.2f\n",
+                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm,
+                sm_count, grid_ctas, waves);
+#endif
+}
+
 template <int stages, int ASmemAlignment, int BSmemAlignment, bool use_prefetch, class ASwizzle, class BSwizzle,
           class bM, class bN, class bK,
           class TA, class TB, class TC, class Alpha, class Beta>
@@ -433,76 +430,83 @@ void gemm_nt(int m, int n, int k,
              Alpha alpha, Beta beta,
              cudaStream_t stream = 0)
 {
-    using namespace cute;
-    static_assert(is_static<bM>::value);
-    static_assert(is_static<bN>::value);
-    static_assert(is_static<bK>::value);
+    // using namespace cute;
+    // static_assert(is_static<bM>::value);
+    // static_assert(is_static<bN>::value);
+    // static_assert(is_static<bK>::value);
 
-    auto problem_shape = make_shape(m, n, k);
+    // auto problem_shape = make_shape(m, n, k);
 
-    // A(M, K) is M-major and the CuTe view of B(N, K) is N-major.
-    // Their leading dimensions must give 16-byte-aligned TMA strides.
-    auto dA = make_stride(_1{}, m);
-    auto dB = make_stride(_1{}, n);
-    auto dC = make_stride(n, _1{});
+    // // A(M, K) is M-major and the CuTe view of B(N, K) is N-major.
+    // // Their leading dimensions must give 16-byte-aligned TMA strides.
+    // auto dA = make_stride(_1{}, m);
+    // auto dB = make_stride(_1{}, n);
+    // auto dC = make_stride(n, _1{});
 
-    // The innermost TMA box dimension must fit in the swizzle width.
-    static_assert(bM{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
-    static_assert(bN{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
-    // Smem address must be at least 128B aligned
-    static_assert(ASmemAlignment % 128 == 0);
-    static_assert(BSmemAlignment % 128 == 0);
-    // Each dimension must have at most 256 element
-    static_assert(bM{} < 256 && bN{} < 256 && bK{} < 256);
-    // Each stage must start at a 128-byte-aligned address.
-    static_assert((bM{} * bK{} * sizeof(TA)) % 128 == 0);
-    static_assert((bN{} * bK{} * sizeof(TB)) % 128 == 0);
+    // // The innermost TMA box dimension must fit in the swizzle width.
+    // static_assert(bM{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
+    // static_assert(bN{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    // // Smem address must be at least 128B aligned
+    // static_assert(ASmemAlignment % 128 == 0);
+    // static_assert(BSmemAlignment % 128 == 0);
+    // // Each dimension must have at most 256 element
+    // static_assert(bM{} < 256 && bN{} < 256 && bK{} < 256);
+    // // Each stage must start at a 128-byte-aligned address.
+    // static_assert((bM{} * bK{} * sizeof(TA)) % 128 == 0);
+    // static_assert((bN{} * bK{} * sizeof(TB)) % 128 == 0);
 
 
-    auto cta_tiler = make_tile(bM{}, bN{}, bK{});
+    // auto cta_tiler = make_tile(bM{}, bN{}, bK{});
 
-    // TMA swizzles byte addresses. Keep M and N contiguous in shared memory.
-    auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
-                                 make_layout(make_shape(bM{}, bK{}, Int<stages>{}),
-                                             make_stride(_1{}, bM{}, bM{} * bK{})));
-    auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
-                                 make_layout(make_shape(bN{}, bK{}, Int<stages>{}),
-                                             make_stride(_1{}, bN{}, bN{} * bK{})));
-    auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(m, k), dA));
-    auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(n, k), dB));
-    auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout(_, _, _0{}));
-    auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout(_, _, _0{}));
+    // // TMA swizzles byte addresses. Keep M and N contiguous in shared memory.
+    // auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
+    //                              make_layout(make_shape(bM{}, bK{}, Int<stages>{}),
+    //                                          make_stride(_1{}, bM{}, bM{} * bK{})));
+    // auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
+    //                              make_layout(make_shape(bN{}, bK{}, Int<stages>{}),
+    //                                          make_stride(_1{}, bN{}, bN{} * bK{})));
+    // auto sC_layout = make_layout(make_shape(bM{}, bN{}));
+    // auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(m, k), dA));
+    // auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(n, k), dB));
+    // auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout(_, _, _0{}));
+    // auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout(_, _, _0{}));
 
-    // Keep the MMA tile within the CTA tile for smaller NT swizzles.
-    using MmaWarpsM = decltype(cute::min(_2{}, bM{} / _16{}));
-    using MmaWarpsN = decltype(cute::min(_4{}, bN{} / _8{}));
-    constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{},
-                                                  Layout<Shape<MmaWarpsM, MmaWarpsN, _1>>{});
-    static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{});
-    static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{});
-    static_assert(bK{} % tile_size<2>(tile_mma_C) == _0{});
-    auto ldsm_copy_A = make_ldsm_copy_atom<true, TA>(tile_mma_C.get_layoutA_TV());
-    auto ldsm_copy_B = make_ldsm_copy_atom<true, TB>(tile_mma_C.get_layoutB_TV());
+    // // Keep the MMA tile within the CTA tile for smaller NT swizzles.
+    // using MmaWarpsM = decltype(cute::min(_2{}, bM{} / _16{}));
+    // using MmaWarpsN = decltype(cute::min(_4{}, bN{} / _8{}));
+    // constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{},
+    //                                               Layout<Shape<MmaWarpsM, MmaWarpsN, _1>>{});
+    // static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{});
+    // static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{});
+    // static_assert(bK{} % tile_size<2>(tile_mma_C) == _0{});
+    // auto ldsm_copy_A = make_ldsm_copy_atom<true, TA>(tile_mma_C.get_layoutA_TV());
+    // auto ldsm_copy_B = make_ldsm_copy_atom<true, TB>(tile_mma_C.get_layoutB_TV());
 
-    dim3 gridDim(cdiv(m, bM{}), cdiv(n, bN{}));
-    dim3 blockDim(size(tile_mma_C));
-    using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
-                                  stages, ASmemAlignment, BSmemAlignment>;
-    auto mC = make_tensor(make_gmem_ptr(tC), make_layout(make_shape(m, n), dC));
-    auto [sD_layout, tma_load_C, tma_store_C, use_tma_epilogue] =
-        make_epilogue_params<Storage>(mC, cta_tiler, tile_mma_C, beta);
-    constexpr size_t smem_size = sizeof(Storage);
-    gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch><<<gridDim, blockDim, smem_size, stream>>>(
-        problem_shape, cta_tiler,
-        tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
-        tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,
-        tC, dC, sD_layout, tma_load_C, tma_store_C, use_tma_epilogue, tile_mma_C,
-        alpha, beta
-    );
+    // dim3 gridDim(cdiv(m, bM{}), cdiv(n, bN{}));
+    // dim3 blockDim(size(tile_mma_C));
+    // using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
+    //                               stages, ASmemAlignment, BSmemAlignment>;
+    // constexpr size_t smem_size = sizeof(Storage);
+    // auto kernel_fptr = &gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch,
+    //     decltype(problem_shape), decltype(cta_tiler),
+    //     TA, decltype(dA), decltype(sA_layout), decltype(tma_copy_A), decltype(ldsm_copy_A),
+    //     TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
+    //     TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
+
+    // configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x, gridDim);
+    // kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
+    //     problem_shape, cta_tiler,
+    //     tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
+    //     tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,
+    //     tC, dC, sC_layout, tile_mma_C,
+    //     alpha, beta
+    // );
+    assert(false && "Not implemented");
 }
 
-template <int stages, int ASmemAlignment, int BSmemAlignment, bool use_prefetch, class ASwizzle, class BSwizzle,
-          class bM, class bN, class bK,
+template <int mainloop_stages, int epilouge_stages, bool delay_refill,
+          int ASmemAlignment, int BSmemAlignment, int CSmemAlignment, bool use_prefetch, class ASwizzle, class BSwizzle, class CSwizzle,
+          class bM, class bN, class bK, class epi_bM, class epi_bN, class epi_TMABox_m, class epi_TMABox_n,
           class TA, class TB, class TC, class Alpha, class Beta>
 void gemm_tn(int m, int n, int k,
              const TA* tA, const TB* tB, TC* tC,
@@ -513,10 +517,17 @@ void gemm_tn(int m, int n, int k,
     static_assert(is_static<bM>::value);
     static_assert(is_static<bN>::value);
     static_assert(is_static<bK>::value);
+    static_assert(is_static<epi_bM>::value);
+    static_assert(is_static<epi_bN>::value);
+    static_assert(is_static<epi_TMABox_m>::value && is_static<epi_TMABox_n>::value);
+    // tma box must divide epi tile evenly
+    static_assert(epi_bM{} % epi_TMABox_m{} == _0{} && epi_bN{} % epi_TMABox_n{} == _0{});
+    // epi tile must divide cta tile evenly
+    static_assert(bM{} % epi_bM{} == _0{} && bN{} % epi_bN{} == _0{});
 
     auto M = int(m);
     auto N = int(n);
-    auto K = int(k);
+    auto K = int(k); 
 
     auto problem_shape = make_shape(M, N, K);
 
@@ -526,62 +537,87 @@ void gemm_tn(int m, int n, int k,
     // The innermost TMA box dimension must fit in the swizzle width.
     static_assert(bK{} * sizeof(TA) <= (16u << ASwizzle::num_bits));
     static_assert(bK{} * sizeof(TB) <= (16u << BSwizzle::num_bits));
+    static_assert(epi_TMABox_n{} * sizeof(TC) <= (16u << CSwizzle::num_bits));
     // Smem address must be at least 128B aligned
     static_assert(ASmemAlignment % 128 == 0);
     static_assert(BSmemAlignment % 128 == 0);
+    static_assert(CSmemAlignment % 128 == 0);
     // check for tma dim requirement (element num < 256 for all dims)
     static_assert(bM{} < 256);
     static_assert(bN{} < 256);
     static_assert(bK{} < 256);
+    static_assert(epi_TMABox_m{} < 256);
     // Each stage must start at a 128-byte-aligned address.
     static_assert((bM{} * bK{} * sizeof(TA)) % 128 == 0);
     static_assert((bN{} * bK{} * sizeof(TB)) % 128 == 0);
+    static_assert((epi_TMABox_m{} * epi_TMABox_n{} * sizeof(TC)) % 128 == 0);
 
     auto cta_tiler = make_tile(bM{}, bN{}, bK{});
 
     // smem_ptr_flag_bits<sizeof_bits_v<TA>> treat offset at byte level, otherwise it will be element level. However tma swizzle use byte level and accept M in [4, 5, 6]
     auto sA_layout = composition(ASwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TA>>{},
-                                 make_layout(make_shape(bM{}, bK{}, Int<stages>{}),
+                                 make_layout(make_shape(bM{}, bK{}, Int<mainloop_stages>{}),
                                              make_stride(bK{}, _1{}, bM{} * bK{})));
     auto sB_layout = composition(BSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TB>>{},
-                                 make_layout(make_shape(bN{}, bK{}, Int<stages>{}),
+                                 make_layout(make_shape(bN{}, bK{}, Int<mainloop_stages>{}),
                                              make_stride(bK{}, _1{}, bN{} * bK{})));
+    auto sC_layout = make_layout(make_shape(bM{}, bN{}));
+
+    auto epi_sC_layout_atom = composition(CSwizzle{}, smem_ptr_flag_bits<sizeof_bits_v<TC>>{},
+                                      make_layout(make_shape(epi_TMABox_m{}, epi_TMABox_n{}),
+                                                  make_stride(epi_TMABox_n{}, _1{})));
+    auto epi_sC_layout_load = tile_to_shape(epi_sC_layout_atom, make_tile(epi_bM{}, epi_bN{}, Int<epilouge_stages>{}));
+    auto epi_sC_layout_store = tile_to_shape(epi_sC_layout_atom, make_tile(epi_bM{}, epi_bN{}, Int<epilouge_stages>{})); // same as load here
+    static_assert(cosize(epi_sC_layout_load(_, _, _0{})) == cosize(epi_sC_layout_store(_, _, _0{}))); // reuse smem in stage granularity, cosize per stage must be identical 
+    static_assert(stride<2>(get_nonswizzle_portion(epi_sC_layout_load)) == stride<2>(get_nonswizzle_portion(epi_sC_layout_store))); // reuse smem in stage granularity, stride/offset of per stage must be identical
+
     auto mA = make_tensor(make_gmem_ptr(tA), make_layout(make_shape(M, K), dA));
     auto mB = make_tensor(make_gmem_ptr(tB), make_layout(make_shape(N, K), dB));
+    auto epi_mC = make_tensor(make_gmem_ptr(tC), make_layout(make_shape(M, N), dC));
     auto tma_copy_A = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout(_, _, _0{}));
     auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout(_, _, _0{}));
+    auto epi_tma_copy_C = make_tma_copy(SM90_TMA_LOAD{}, epi_mC, epi_sC_layout_load(_, _, _0{}));
+    auto epi_tma_store_C = make_tma_copy(SM90_TMA_STORE{}, epi_mC, epi_sC_layout_store(_, _, _0{}));
     // 8 x 32 = 256 threads
     // LDSM_A x4 | LDSM_B x 2
     // constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 32x32x16
     // 4 x 32 = 128 threads
     // LDSM_A x4 | LDSM_B x4
-    constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{},
-                                                    Layout<Shape<_2, _2, _1>>{},
+    TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, 
+                                                    Layout<Shape<_2, _2, _1>>{}, 
                                                     Tile<_32, _32, _16>{}); // 32x32x16
 
     #if DEBUG
         print("LDSM bits A: %d\n", int(size<1>(tile_mma_C.get_layoutA_TV()) * sizeof_bits_v<TA>));
         print("LDSM bits B: %d\n", int(size<1>(tile_mma_C.get_layoutB_TV()) * sizeof_bits_v<TB>));
     #endif
-    static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{});
-    static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{});
+    static_assert(bM{} % tile_size<0>(tile_mma_C) == _0{} && epi_bM{} % tile_size<0>(tile_mma_C) == _0{});
+    static_assert(bN{} % tile_size<1>(tile_mma_C) == _0{} && epi_bN{} % tile_size<1>(tile_mma_C) == _0{});
     static_assert(bK{} % tile_size<2>(tile_mma_C) == _0{});
     auto ldsm_copy_A = make_ldsm_copy_atom<false, TA>(tile_mma_C.get_layoutA_TV());
     auto ldsm_copy_B = make_ldsm_copy_atom<false, TB>(tile_mma_C.get_layoutB_TV());
 
     dim3 gridDim(cdiv(M, bM{}), cdiv(N, bN{}));
     dim3 blockDim(size(tile_mma_C));
-    using Storage = SharedStorage<TA, TB, decltype(sA_layout), decltype(sB_layout),
-                                  stages, ASmemAlignment, BSmemAlignment>;
-    auto mC = make_tensor(make_gmem_ptr(tC), make_layout(make_shape(M, N), dC));
-    auto [sD_layout, tma_load_C, tma_store_C, use_tma_epilogue] =
-        make_epilogue_params<Storage>(mC, cta_tiler, tile_mma_C, beta);
+    using Storage = SharedStorage<TA, TB, TC, decltype(sA_layout), decltype(sB_layout), decltype(epi_sC_layout_load),
+                                  mainloop_stages, epilouge_stages, ASmemAlignment, BSmemAlignment, CSmemAlignment>;
     constexpr size_t smem_size = sizeof(Storage);
-    gemm_device<stages, ASmemAlignment, BSmemAlignment, use_prefetch><<<gridDim, blockDim, smem_size, stream>>>(
+    auto kernel_fptr = &gemm_device<mainloop_stages, epilouge_stages, delay_refill,
+        ASmemAlignment, BSmemAlignment, CSmemAlignment, use_prefetch,
+        decltype(problem_shape), decltype(cta_tiler),
+        TA, decltype(dA), decltype(sA_layout), decltype(tma_copy_A), decltype(ldsm_copy_A),
+        TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
+        TC, decltype(dC), decltype(sC_layout), decltype(tile_mma_C),
+        epi_bM, epi_bN, decltype(epi_sC_layout_load), decltype(epi_sC_layout_store),
+        decltype(epi_tma_copy_C), decltype(epi_tma_store_C), Alpha, Beta>;
+
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x, gridDim);
+    kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
         tB, dB, sB_layout, tma_copy_B, ldsm_copy_B,
-        tC, dC, sD_layout, tma_load_C, tma_store_C, use_tma_epilogue, tile_mma_C,
+        tC, dC, sC_layout, tile_mma_C,
+        epi_bM{}, epi_bN{}, epi_sC_layout_load, epi_sC_layout_store, epi_tma_copy_C, epi_tma_store_C,
         alpha, beta
     );
 }
@@ -603,42 +639,55 @@ void gemm_host(int m, int n, int k,
 {
     static_assert(ASwizzle::num_base == 4 && BSwizzle::num_base == 4,
                   "Expected 16-byte TMA swizzle atoms");
-    constexpr int stages = 2;
+    constexpr int mainloop_stages = 2;
     constexpr int ASmemAlignment = 128;
     constexpr int BSmemAlignment = 128;
     if constexpr (UseTN) {
-        gemm_tn<stages, ASmemAlignment, BSmemAlignment, UsePrefetch, ASwizzle, BSwizzle, bM, bN, bK>(
+        constexpr int epilouge_stages = 2;
+        constexpr bool delay_refill = true; // Single-stage epilogues always refill immediately.
+        constexpr int CSmemAlignment = 128;
+        using CSwizzle = ASwizzle;
+        using epi_bM = cute::_32;
+        using epi_bN = cute::_32;
+        // One contiguous FP32 box row spans the selected swizzle width.
+        using epi_TMABox_n = cute::Int<(16u << CSwizzle::num_bits) / sizeof(TC)>;
+        gemm_tn<mainloop_stages, epilouge_stages, delay_refill, ASmemAlignment, BSmemAlignment, CSmemAlignment,
+                UsePrefetch, ASwizzle, BSwizzle, CSwizzle, bM, bN, bK, epi_bM, epi_bN, epi_bM, epi_TMABox_n>(
             m, n, k, A, B, C, alpha, beta, stream);
     } else {
-        gemm_nt<stages, ASmemAlignment, BSmemAlignment, UsePrefetch, ASwizzle, BSwizzle, bM, bN, bK>(
+        gemm_nt<mainloop_stages, ASmemAlignment, BSmemAlignment, UsePrefetch, ASwizzle, BSwizzle, bM, bN, bK>(
             m, n, k, A, B, C, alpha, beta, stream);
     }
 }
 
 int main(int argc, char* argv[]) {
     int repeats = 1;
-    std::string layout = "nt";
+    std::string layout = "tn";
     bool cpu_test = false;
     bool use_prefetch = false;
     std::string swizzle_type = "s128B";
-    std::string beta_arg = "0";
     argparse::ArgumentParser parser("CuTe matrix multiplication benchmark. Enter M, N, and K on stdin.");
     parser.add_argument({"-r", "--repeats", "repeats"}, repeats, "Number of benchmark runs.", 1);
     parser.add_argument({"-l", "--layout", "layout"}, layout, "Input matrix layout.", {"nt", "tn"});
-    parser.add_flag({"-p", "--prefetch", "prefetch"}, use_prefetch, "Prefetch TMA descriptors.");
+    parser.add_flag({"-p", "--prefetch", "prefetch"}, use_prefetch, "Enable register prefetch.");
     parser.add_argument({"-s", "--swizzle", "swizzle"}, swizzle_type, "Shared-memory swizzle.", {"s32B", "s64B", "s128B"});
-    parser.add_argument({"--beta"}, beta_arg, "Coefficient of old C. Nonzero values enable the epilogue TMA load.");
     parser.add_flag({"-c", "--cpu", "mode"}, cpu_test, "Verify the GPU result against the CPU reference.", "cpu", "gpu");
     if (const auto status = parser.parse_args(argc, argv)) {
         return *status;
     }
 
     const bool use_tn = layout == "tn";
+    if (!use_tn) {
+        std::cerr << "Only TN is implemented for this kernel.\n";
+        return EXIT_FAILURE;
+    }
     printDeviceProps();
     int m, n, k;
     std::cout << "M, N, K = \n";
-    if (!(std::cin >> m >> n >> k) || m <= 0 || n <= 0 || k <= 0) {
-        std::cerr << "Expected positive M, N, and K.\n";
+    std::cin >> m >> n >> k;
+
+    if (!std::cin || m <= 0 || n <= 0 || k <= 0 || n % 4 != 0 || k % 8 != 0) {
+        std::cerr << "Expected positive M, N, K with N divisible by 4 and K divisible by 8 for TMA strides.\n";
         return EXIT_FAILURE;
     }
     using TA = cutlass::bfloat16_t;
@@ -648,12 +697,7 @@ int main(int argc, char* argv[]) {
     using Beta = float;
 
     Alpha alpha = 1.0f;
-    char* beta_end = nullptr;
-    Beta beta = std::strtof(beta_arg.c_str(), &beta_end);
-    if (beta_end == beta_arg.c_str() || *beta_end != '\0' || !std::isfinite(beta)) {
-        std::cerr << "Expected a finite --beta value.\n";
-        return EXIT_FAILURE;
-    }
+    Beta beta = 0.0f;
 
     thrust::host_vector<TA> h_A(m*k);
     thrust::host_vector<TB> h_B(n*k);
@@ -673,8 +717,13 @@ int main(int argc, char* argv[]) {
         using Swizzle64B  = cute::Swizzle<2, 4, 3>;
         using Swizzle32B  = cute::Swizzle<1, 4, 3>;
         if (swizzle_type == "s128B") {
-            using bM = cute::_64;
-            using bN = cute::_64;
+            // Slower, SW Power Cap
+            // using bM = cute::_64;
+            // using bN = cute::_64;
+            // using bK = cute::_64;
+            // Use the larger tile for TN. The NT TMA box holds at most 64 BF16 elements along M and N.
+            using bM = std::conditional_t<UseTN, cute::_96, cute::_64>;
+            using bN = bM;
             using bK = cute::_64;
             gemm_host<UseTN, UsePrefetch, Swizzle128B, Swizzle128B, bM, bN, bK>(
                 m, n, k, d_A.data().get(), d_B.data().get(), d_C.data().get(), alpha, beta);
@@ -693,7 +742,7 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    auto launch = [&] {
+    const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer([&] {
         if (use_tn) {
             if (use_prefetch)
                 launch_kernel(std::true_type{}, std::true_type{});
@@ -705,17 +754,10 @@ int main(int argc, char* argv[]) {
             else
                 launch_kernel(std::false_type{}, std::false_type{});
         }
-    };
-    const auto [gpu_total_ms, gpu_avg_ms] = kernelTimer(launch, repeats);
+    }, repeats);
     CUTE_CHECK_LAST();
 
     if (cpu_test) {
-        if (beta != 0.0f && repeats > 1) {
-            // The timed repetitions update C in place. Verify a single update from the original C.
-            d_C = h_C;
-            launch();
-            CUDA_CHECK(cudaDeviceSynchronize());
-        }
         const thrust::host_vector<TC> res = d_C;
         const auto a_layout = use_tn ? MatrixLayout::RowMajor : MatrixLayout::ColumnMajor;
         // CuTe views B as (N, K). The CPU reference uses logical B(K, N).
@@ -723,13 +765,8 @@ int main(int argc, char* argv[]) {
         constexpr const auto c_layout = MatrixLayout::RowMajor;
         const std::vector<float> a_cpu(h_A.begin(), h_A.end());
         const std::vector<float> b_cpu(h_B.begin(), h_B.end());
-        auto cpu_result = reference_matmul(a_cpu, b_cpu, m, n, k, gpu_avg_ms,
-                                           a_layout, b_layout, c_layout);
-        if (beta != 0.0f) {
-            for (size_t i = 0; i < cpu_result.size(); ++i) {
-                cpu_result[i] += beta * h_C[i];
-            }
-        }
+        const auto cpu_result = reference_matmul(a_cpu, b_cpu, m, n, k, gpu_avg_ms,
+                                                a_layout, b_layout, c_layout);
         constexpr double atol = 1e-5;
         constexpr double rtol = 2e-5;
         const bool matches = verify_matmul({res.data(), res.size()}, cpu_result, m, n,

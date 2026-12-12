@@ -1,9 +1,11 @@
 /*
 LDSM_LOAD from smem -> rmem, register pipeline was used, vec store was used
 BF16 Matmul + FP32 Accumulation
-!!! current setting will result in SW Power Cap and make SM clock decline !!! use 96x96x64, 2 stage, TN, s128B to avoid it 
+!!! current setting will result in SW Power Cap and make SM clock decline !!! use 96x96x64, 2 stage, TN, s128B to avoid it on 4096 square matrices GEMM
 */
+#ifndef DEBUG
 #define DEBUG 0
+#endif
 
 #include <argparser.hpp>
 #include <utils.hpp>
@@ -237,7 +239,7 @@ void gemm_device(ProblemShape shape_MNK, CtaTiler cta_tiler,
     const int remaining_m = size<0>(shape_MNK) - int(blockIdx.x) * size<0>(cta_tiler);
     const int remaining_n = size<1>(shape_MNK) - int(blockIdx.y) * size<1>(cta_tiler);
     if (remaining_m >= size<0>(cta_tiler) && remaining_n >= size<1>(cta_tiler)) {
-        if (beta != 0.0f) {
+        if (beta != Beta{0}) {
             copy(StoreAtom{}, tCgC, tCrD);
         }
         axpby(alpha, tCrC, beta, tCrD);
@@ -267,19 +269,27 @@ constexpr auto make_ldsm_copy_atom(LayoutTV const&)
 }
 
 template <size_t SmemSize, class Kernel>
-static void configure_gemm_kernel(Kernel kernel, unsigned block_size)
+static void configure_gemm_kernel(Kernel kernel, unsigned block_size, [[maybe_unused]] dim3 grid_dim)
 {
     if constexpr (SmemSize > 48 * 1024) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SmemSize));
     }
 #if DEBUG
     int ctas_per_sm;
+    int device;
+    int sm_count;
     cudaFuncAttributes attrs{};
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &ctas_per_sm, kernel, block_size, SmemSize));
     CUDA_CHECK(cudaFuncGetAttributes(&attrs, kernel));
-    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d\n",
-                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm);
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    const size_t grid_ctas = static_cast<size_t>(grid_dim.x) * grid_dim.y * grid_dim.z;
+    const double waves = static_cast<double>(grid_ctas) / (sm_count * ctas_per_sm);
+    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d "
+                "sm_count=%d grid_ctas=%zu waves=%.2f\n",
+                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm,
+                sm_count, grid_ctas, waves);
 #endif
 }
 
@@ -354,7 +364,7 @@ void gemm_nt(int m, int n, int k,
         TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
         TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
 
-    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x, gridDim);
     kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
@@ -416,12 +426,12 @@ void gemm_tn(int m, int n, int k,
     auto tma_copy_B = make_tma_copy(SM90_TMA_LOAD{}, mB, sB_layout(_, _, _0{}));
     // 8 x 32 = 256 threads
     // LDSM_A x4 | LDSM_B x 2
-    // constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 32x32x16
+    constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, Layout<Shape<_2, _4, _1>>{}); // 32x32x16
     // 4 x 32 = 128 threads
     // LDSM_A x4 | LDSM_B x4
-    constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, 
-                                                    Layout<Shape<_2, _2, _1>>{}, 
-                                                    Tile<_32, _32, _16>{}); // 32x32x16
+    // constexpr TiledMMA tile_mma_C = make_tiled_mma(SM80_16x8x16_F32BF16BF16F32_TN{}, 
+    //                                                 Layout<Shape<_2, _2, _1>>{}, 
+    //                                                 Tile<_32, _32, _16>{}); // 32x32x16
 
     #if DEBUG
         print("LDSM bits A: %d\n", int(size<1>(tile_mma_C.get_layoutA_TV()) * sizeof_bits_v<TA>));
@@ -444,7 +454,7 @@ void gemm_tn(int m, int n, int k,
         TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
         TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
 
-    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x, gridDim);
     kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,

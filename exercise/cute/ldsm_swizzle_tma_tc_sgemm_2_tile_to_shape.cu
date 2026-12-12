@@ -2,7 +2,9 @@
 LDSM GEMM with independently tiled TMA boxes
 BF16 Matmul + FP32 Accumulation
 */
+#ifndef DEBUG
 #define DEBUG 0
+#endif
 
 #include <argparser.hpp>
 #include <utils.hpp>
@@ -32,19 +34,27 @@ struct SharedStorage {
 };
 
 template <size_t SmemSize, class Kernel>
-static void configure_gemm_kernel(Kernel kernel, unsigned block_size)
+static void configure_gemm_kernel(Kernel kernel, unsigned block_size, [[maybe_unused]] dim3 grid_dim)
 {
     if constexpr (SmemSize > 48 * 1024) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SmemSize));
     }
 #if DEBUG
     int ctas_per_sm;
+    int device;
+    int sm_count;
     cudaFuncAttributes attrs{};
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &ctas_per_sm, kernel, block_size, SmemSize));
     CUDA_CHECK(cudaFuncGetAttributes(&attrs, kernel));
-    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d\n",
-                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm);
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    const size_t grid_ctas = static_cast<size_t>(grid_dim.x) * grid_dim.y * grid_dim.z;
+    const double waves = static_cast<double>(grid_ctas) / (sm_count * ctas_per_sm);
+    std::printf("RESOURCES smem=%zu threads=%u regs=%d local=%zu ctas_per_sm=%d "
+                "sm_count=%d grid_ctas=%zu waves=%.2f\n",
+                SmemSize, block_size, attrs.numRegs, attrs.localSizeBytes, ctas_per_sm,
+                sm_count, grid_ctas, waves);
 #endif
 }
 
@@ -437,7 +447,7 @@ void gemm_host(int m, int n, int k,
         TB, decltype(dB), decltype(sB_layout), decltype(tma_copy_B), decltype(ldsm_copy_B),
         TC, decltype(dC), decltype(sC_layout), std::remove_const_t<decltype(tile_mma_C)>, Alpha, Beta>;
 
-    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x);
+    configure_gemm_kernel<smem_size>(kernel_fptr, blockDim.x, gridDim);
     kernel_fptr<<<gridDim, blockDim, smem_size, stream>>>(
         problem_shape, cta_tiler,
         tA, dA, sA_layout, tma_copy_A, ldsm_copy_A,
